@@ -8,6 +8,7 @@ use crate::lexer::Lexer;
 use crate::parser::{EditorSites, Parser};
 
 pub const STD_MODULES: &[(&str, &str)] = &[
+    ("std.native", include_str!("../std/native.ms")),
     ("std.str", include_str!("../std/str.ms")),
     ("std.list", include_str!("../std/list.ms")),
     ("std.fs", include_str!("../std/fs.ms")),

@@ -58,6 +58,18 @@ External calls borrow buffers only for the call unless a snapshot is explicitly 
 - `get(xs, i: usize) -> T?` and `get(map, key) -> V?` return independent values or `none`.
 - **Map methods**: `Map<K, V>.new()`, `.insert(k, v)`, `.remove(k) -> bool`, `.keys() -> [K]`, `.values() -> [V]`, `.clear()`. Overwriting a key keeps its position. Removing and reinserting it puts it last, even across compaction.
 
+### `use std.native as mem`
+
+Trusted raw operations use `usize` byte addresses. The caller owns bounds, alignment, lifetime and synchronization. `--memory-check` does not track these addresses.
+
+- Direct calls `mem.stack(bytes, align)` and `mem.static_zero(bytes, align)` reserve uninitialized frame storage and zero-initialized process storage respectively, one slot per call site. Use a positive constant byte count fitting `isize` and a power-of-two alignment up to 2^29. Both accept constant integer expressions or a `usize` module constant.
+- `mem.literal("text")` returns a read-only UTF-8 address with a trailing NUL. `mem.embed("file.bin", align)` embeds the exact bytes of a file relative to the declaring module at code generation. Both require plain literals and direct calls.
+- `mem.load_T(addr) -> T` and `mem.store_T(addr, value)` allow unaligned native-endian access for each integer or float type. `mem.copy(dst, src, bytes)` requires disjoint ranges. `mem.move(dst, src, bytes)` allows overlap. `mem.fill(dst, value: u8, bytes)` repeats a byte.
+- `mem.f32_bits(f32) -> u32` and `mem.f32_from_bits(u32) -> f32` preserve bits. The `f64` pair uses `u64`.
+- Naturally aligned `i32` and `i64` support `atomic_load_T(addr)` (acquire), `atomic_store_T(addr, value)` (release), `atomic_fetch_add_T(addr, value)` and strong `atomic_compare_exchange_T(addr, expected, desired)`. Both updates return the old value with acquire-release ordering and acquire on failed exchange. Also `atomic_fetch_add_f64`.
+- `extern fn length(text: ptr, cap: usize) -> usize = "lml_strnlen"` passes the first `usize` as a pointer. `vector<R>` passes a homogeneous integer or float record as SIMD lanes. `extern fn invoke(f: ptr, ctx: ptr) = indirect` calls `f` with `ctx`. Match the exact ABI.
+- `mem.function(worker)` takes a visible nongeneric function or direct extern with read-only parameters. Inputs and results must be scalars or plain nongeneric records of such fields, with no owned storage or destructor. On a Minst callback `usize` maps to `ptr` for parameters and results. External symbols keep their declared ABI. No lambdas, intrinsics or indirect targets.
+
 ## 2. Zig-Style `str` Invariant (`[:0]const u8`) & RAII Drop
 - Layout: `%MinstStr = { ptr, i64, i64 }` (`ptr`, `len`, `cap`) where `ptr` holds `len` UTF-8 bytes and **`ptr[len] == 0`** (sentinel NUL excluded from `len`). `cap == 0` marks static rodata literals (O(1) copy, no-op drop); `cap > 0` marks heap-owned buffers reclaimed automatically at scope exit.
 - Guarantees O(1) `len(s)`, zero-copy interop with Zero-CRT `lml/fs` / `lml/net` / OS APIs, and deterministic leak-free reclamation of `str`, `[T]`, `Map<K, V>`, `T?`, `Result<T, E>`, `type`, and recursive `enum` values without `'a` lifetimes or GC.

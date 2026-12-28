@@ -637,6 +637,22 @@ impl<'a> Parser<'a> {
         })
     }
 
+    // ABI spelling is only meaningful at the external boundary. All ordinary
+    // type checking and editor signatures see the corresponding Minst value.
+    fn parse_external_type(&mut self) -> Option<(TypeExpr, ExternalAbi)> {
+        let mut ty = self.parse_type_expr()?;
+        if let TypeExpr::Named { name, args, .. } = &mut ty {
+            if name == "ptr" && args.is_empty() {
+                *name = "usize".into();
+                return Some((ty, ExternalAbi::Pointer));
+            }
+            if name == "vector" && args.len() == 1 {
+                return Some((args.remove(0), ExternalAbi::Vector));
+            }
+        }
+        Some((ty, ExternalAbi::Value))
+    }
+
     fn parse_extern_fn(&mut self, is_pub: bool) -> Option<ExternFnDecl> {
         self.advance(); // extern
         self.expect(TokenKind::Fn, "`fn` after `extern`")?;
@@ -644,6 +660,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen, "`(`")?;
         self.skip_newlines();
         let mut params = Vec::new();
+        let mut param_abi = Vec::new();
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RParen) {
             let pspan = self.peek().span;
             let mode = match self.peek().kind {
@@ -659,7 +676,8 @@ impl<'a> Parser<'a> {
             };
             let (pname, _) = self.expect_ident("parameter name")?;
             self.expect(TokenKind::Colon, "`:`")?;
-            let ty = self.parse_type_expr()?;
+            let (ty, abi) = self.parse_external_type()?;
+            param_abi.push(abi);
             params.push(Param {
                 mode,
                 name: pname,
@@ -675,16 +693,48 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RParen, "`)`")?;
-        let ret_ty = if matches!(self.peek().kind, TokenKind::Arrow) {
+        let (ret_ty, result_abi) = if matches!(self.peek().kind, TokenKind::Arrow) {
             self.advance();
-            Some(self.parse_type_expr()?)
+            let (ty, abi) = self.parse_external_type()?;
+            (Some(ty), abi)
         } else {
-            None
+            (None, ExternalAbi::Value)
+        };
+        let target = if matches!(self.peek().kind, TokenKind::Eq) {
+            self.advance();
+            self.skip_newlines();
+            let token = self.peek().clone();
+            match &token.kind {
+                TokenKind::Ident(mode) if mode == "indirect" => {
+                    self.advance();
+                    ExternalTarget::Indirect
+                }
+                TokenKind::Str(parts) if matches!(parts.as_slice(), [RawStrPart::Literal(_)]) => {
+                    let RawStrPart::Literal(symbol) = &parts[0] else {
+                        unreachable!()
+                    };
+                    self.advance();
+                    ExternalTarget::Symbol(symbol.clone())
+                }
+                _ => {
+                    self.error(
+                        "E100",
+                        token.span,
+                        "expected a plain external symbol string or `indirect`",
+                    );
+                    return None;
+                }
+            }
+        } else {
+            ExternalTarget::Direct
         };
         self.expect_stmt_end();
         Some(ExternFnDecl {
             is_pub,
             name,
+            param_abi,
+            result_abi,
+            target,
             params,
             ret_ty,
             span,

@@ -40,6 +40,7 @@ impl Checker<'_> {
         }
         let sig = FnSig {
             instance: None,
+            immediate_flag: false,
             owner_args: Vec::new(),
             is_pub: info.is_pub,
             generic_params: info.generic_params.clone(),

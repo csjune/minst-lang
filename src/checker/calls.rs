@@ -40,6 +40,24 @@ impl Checker<'_> {
         for ty in explicit_type_args {
             self.check_type_ref(ty);
         }
+        if let Expr::Member { object, field, .. } = base_callee
+            && let Expr::Ident(alias, _) = object.as_ref()
+            && self.lookup_local(alias).is_none()
+            && self.imports.get(alias).is_some_and(|id| id == "std.native")
+            && super::native::requires_source(field)
+        {
+            self.check_native_address(field, args, span);
+            if field == "function" {
+                if !explicit_type_args.is_empty() {
+                    self.error("E212", span, "native.function takes no type arguments");
+                }
+                return Some(TypeExpr::Named {
+                    name: "usize".into(),
+                    args: vec![],
+                    span,
+                });
+            }
+        }
         // Handle built-in collection higher-order functions first so lambda params get inferred types
         if let Expr::Ident(fname, _) = base_callee
             && let Some(callback_arity) = crate::builtins::callback_arity(fname)

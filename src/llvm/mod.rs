@@ -10,6 +10,7 @@ mod hash;
 mod intrinsics;
 mod layout;
 mod memory;
+mod native;
 mod operators;
 mod optimize;
 mod parallel;
@@ -67,6 +68,7 @@ pub struct LlvmCodegen<'a> {
     declarations: BTreeMap<String, externs::Declaration>,
     emitted_helpers: HashSet<String>,
     globals: Vec<String>,
+    native_globals: HashMap<native::NativeKey, String>,
     str_literals: HashMap<String, (String, usize)>,
     functions_ir: Vec<String>,
     emitted_monos: HashSet<String>,
@@ -168,6 +170,7 @@ impl<'a> LlvmCodegen<'a> {
             declarations: BTreeMap::new(),
             emitted_helpers: HashSet::from(["__minst_live_alloc_count".to_string()]),
             globals: Vec::new(),
+            native_globals: HashMap::new(),
             str_literals: HashMap::new(),
             functions_ir: Vec::new(),
             emitted_monos: HashSet::new(),

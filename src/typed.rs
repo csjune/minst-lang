@@ -5,8 +5,30 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) type ProgramPlan = HashMap<String, ModulePlan>;
 
+#[derive(Clone)]
+pub(crate) enum NativeAddress {
+    Stack {
+        size: u64,
+        align: u64,
+    },
+    Zero {
+        size: u64,
+        align: u64,
+    },
+    Literal(String),
+    Embed {
+        path: std::path::PathBuf,
+        align: u64,
+    },
+    Function {
+        module: String,
+        name: String,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct ModulePlan {
+    pub native_addresses: HashMap<ExprId, NativeAddress>,
     /// Checked collection query targets, including unqualified named callbacks.
     pub queries: HashMap<ExprId, crate::builtins::Query>,
     /// Resolved value nodes. Type variables here are rigid parameters of the

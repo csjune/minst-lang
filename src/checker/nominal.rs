@@ -77,6 +77,7 @@ impl<'a> Checker<'a> {
                     e.variants.iter().flat_map(|v| v.fields.iter()),
                 ),
                 Item::ExternFn(f) => {
+                    self.check_external_abi(f);
                     self.check_parameters(&f.params);
                     self.check_decl_types(&[], f.params.iter().map(|p| &p.ty).chain(&f.ret_ty))
                 }

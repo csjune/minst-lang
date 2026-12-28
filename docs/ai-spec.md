@@ -1,17 +1,17 @@
 # minst v0.2
-LLVM 23 IR, `lml` + `lml-std`, default Zero-CRT. RAII Drop.
+LLVM 23 IR + lml, Zero-CRT. RAII Drop.
 No lifetimes, no macros, `::`, `;` or `use *`.
 
 ## Modules
-- `.ms`, `//`, `/* */`. Newline ends a statement unless `. ?. |> ??` follow.
+- `.ms`, `//`, `/* */`. Newline ends statements unless `. ?. |> ??` follow.
 - `use std.cli`, `use geo.point as pt` (entry-relative, scoped). `cli.parse_with(argv,["o"])`.
-- `pub` exports. `pub const N:u32=0xFF*1_000` (`pt.N`), `0b10`, `1.5e-3`. Trusted `extern fn`.
-- `test "x"{assert true}` (or `-> Result<(),str>`). `test "p"(x:u8,b:bool)` stops at failure. `--seed --cases --replay`. `--stats` allocations/copies.
+- `pub` exports. `pub const N:u32=0xFF*1_000` (`pt.N`), `0b10`, `1.5e-3`. Trusted `std.native`, `extern fn` (`ptr`, `vector<R>`).
+- `test "x"{assert true}` (or `-> Result<(),str>`). `test "p"(x:u8,b:bool)` stops at failure. `--seed --cases --replay`. `--stats` allocs/copies.
 
 ## Types
-- `let` immutable, `var` mutable. Unit `()`. Only literals adapt width. Cast `as`.
+- `let` immutable, `var` mutable. Unit `()`. Literals adapt widths. Cast `as`.
 - Copy `bool i8..i64 isize u8..u64 usize f32 f64 char`.
-- Ints wrap. `math.checked_add`/`math.checked_mul` give `none` on overflow. `& | ^ << >>`, compound forms, unary `!`. Shifts mod width. No int /0 or %0. Float to int saturates (NaN 0).
+- Ints wrap. `math.checked_add`/`math.checked_mul` → `none` on overflow. `& | ^ << >>`, compound forms, unary `!`. Shifts mod width. No int /0 or %0. Float to int saturates (NaN 0).
 - `str` (UTF-8 + NUL, NUL-free paths/env keys), `[T]`, insertion-ordered `Map<K,V>`, `T?`, `Result<T,E>`.
 - Left to right `"{name} {n+1} {n=} {'}'}"` (`\{`, `\}`). `[none,some(4)]` infers `[i32?]`. `let xs:[i32]=[]`.
 - `str.to_bytes`, `str.from_bytes(bs)->Result<str,str>` copy. Byte offsets for `str.slice(s,i,j)->str?`, `str.index_of`. `len` bytes/items.
@@ -20,7 +20,7 @@ No lifetimes, no macros, `::`, `;` or `use *`.
 - `xs.pop()` moves last (`T?`). `.clear()` drops all. Structural `==`/`!=`. No `a<b<c`.
 
 ## Ownership
-- `snake_case` fns, `UPPER_SNAKE_CASE` constants. Typed params. `fn main()` or `->Result<(),str>`.
+- `snake_case` fns, `UPPER_SNAKE_CASE` consts. Typed params. `fn main()` or `->Result<(),str>`.
 - `let b=a` copies plain data. `return ok(x)` can move owned x. Exclusive `E214`, moved `E215` until reset on all paths.
 - `x:T` reads, `mut x:T` borrows (`bump(mut n)`), `take x:T` needs `f(take x)` for non-Copy locals. `E.Empty` is fresh.
 - Lend fixed arrays per call with `__minst_begin_list_borrow` and `__minst_end_list_borrow` (M006).

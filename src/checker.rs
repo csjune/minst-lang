@@ -14,6 +14,7 @@ use flow::Evaluation;
 pub(crate) use flow::block_always_diverges;
 mod inference;
 mod naming;
+mod native;
 mod nominal;
 mod patterns;
 mod recursion;
@@ -27,6 +28,8 @@ use crate::module::{LoadedModule, LoadedProgram, ModuleIndex, is_known_std_short
 #[derive(Debug, Clone)]
 pub struct FnSig {
     instance: Option<Box<specialize::Instance>>,
+    // llvm.cttz and llvm.ctlz have an immediate boolean second operand.
+    immediate_flag: bool,
     // Concrete owner arguments are in the caller's scope. Substitute them
     // together with method arguments so neither can capture the other.
     owner_args: Vec<(String, TypeExpr)>,
@@ -65,6 +68,8 @@ pub struct TraitInfo {
 #[derive(Debug, Clone, Default)]
 pub struct SymbolTable {
     pub constants: HashMap<String, (bool, TypeExpr)>,
+    const_sizes: HashMap<String, u64>,
+    non_addressable: HashSet<String>,
     pub functions: HashMap<String, FnSig>,
     pub types: HashMap<String, TypeInfo>,
     pub enums: HashMap<String, EnumInfo>,
@@ -515,6 +520,12 @@ impl<'a> Checker<'a> {
         for item in &program.items {
             match item {
                 Item::Const(c) => {
+                    if named(&c.ty, "usize")
+                        && let Expr::Int(value, _) = &c.value
+                        && let Ok(size) = value.parse()
+                    {
+                        self.symbols.const_sizes.insert(c.name.clone(), size);
+                    }
                     if self
                         .symbols
                         .constants
@@ -538,6 +549,12 @@ impl<'a> Checker<'a> {
                         .insert(f.name.clone(), fn_sig(f, &self.module_id, false));
                 }
                 Item::ExternFn(ef) => {
+                    if self.module_id == "std.native"
+                        || matches!(ef.target, ExternalTarget::Indirect)
+                        || matches!(&ef.target, ExternalTarget::Symbol(s) if s.starts_with("llvm."))
+                    {
+                        self.symbols.non_addressable.insert(ef.name.clone());
+                    }
                     self.check_function_name(&ef.name, ef.span);
                     if !self.module_id.starts_with("std.") {
                         if ef.name == "__minst_live_alloc_count" {
@@ -569,6 +586,8 @@ impl<'a> Checker<'a> {
                         ef.name.clone(),
                         FnSig {
                             instance: None,
+                            immediate_flag: matches!(&ef.target, ExternalTarget::Symbol(s)
+                                if s.starts_with("llvm.cttz.") || s.starts_with("llvm.ctlz.")),
                             owner_args: Vec::new(),
                             is_pub: ef.is_pub,
                             generic_params: Vec::new(),
@@ -3109,6 +3128,14 @@ impl<'a> Checker<'a> {
                     && self.lookup_local(alias).is_none()
                 {
                     if let Some(target_mod) = self.imports.get(alias).cloned() {
+                        if target_mod == "std.native" && native::requires_source(fname) {
+                            self.error(
+                                "E207",
+                                span,
+                                "this native operation requires a direct call",
+                            );
+                            return None;
+                        }
                         if self.removed_module_query(&target_mod, fname, span) {
                             return None;
                         }
@@ -3402,6 +3429,18 @@ impl<'a> Checker<'a> {
         arg_tys: &[Option<TypeExpr>],
         span: Span,
     ) -> Option<TypeExpr> {
+        if sig.immediate_flag
+            && !matches!(
+                call_args.and_then(|a| a.get(1)).map(|a| &a.expr),
+                Some(Expr::Bool(..))
+            )
+        {
+            self.error(
+                "E207",
+                span,
+                "the zero-input flag of a leading/trailing zero count must be a boolean literal",
+            );
+        }
         let mut subst: HashMap<_, _> = sig.owner_args.iter().cloned().collect();
         if !explicit_type_args.is_empty() {
             if sig.generic_params.is_empty() {
@@ -3945,6 +3984,7 @@ fn named(ty: &TypeExpr, expected: &str) -> bool {
 fn fn_sig(f: &FnDecl, module: &str, generic_owner: bool) -> FnSig {
     FnSig {
         instance: specialize::Instance::new(module, f, generic_owner),
+        immediate_flag: false,
         owner_args: Vec::new(),
         is_pub: f.is_pub,
         generic_params: f.generic_params.clone(),

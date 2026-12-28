@@ -1,6 +1,6 @@
 # Native buffer and handle contracts
 
-`extern fn` is a trusted boundary, not proof that an external implementation obeys its signature. The compiler lowers declarations and built-ins through `src/llvm/{calls,intrinsics,runtime}.rs` and `src/llvm/std/*.ll`. This inventory groups the 77 distinct standard `extern fn` names by contract; it also covers compiler-supplied helpers with no `.ms` declaration.
+`extern fn` and `std.native` are trusted boundaries. The caller must check the actual ABI and lifetime of each resource. The compiler lowers these operations through `src/llvm/{externs,native,calls,intrinsics,runtime}.rs` and `src/llvm/std/*.ll`. This inventory groups standard declarations and compiler-supplied helpers by contract.
 
 ## Calling conventions
 
@@ -20,6 +20,14 @@
 | gfx, bitmap, window | Exclusive pixel writes and borrowed glyph data; title and present pixels must not be retained after return. Poll writes a caller-owned event | Validate dimensions before drawing. `Window` closes the returned backend handle; backend must copy anything it retains |
 | audio | Sample and conversion are synchronous. Playback **copies** PCM into its callback context before starting | Failed start frees the context. Stop must quiesce callbacks before freeing it. A mock test reads the original samples after the input is cleared. This does not verify physical devices |
 | thread | Worker context borrows live parent slots. Parallel map shares the input and gives each index one output slot | The `lml` call joins before the caller owns the output. Never retain the context. Each atomic is freed once by its owner |
+
+## Raw storage and function addresses
+
+- `std.native` returns untracked integer addresses. The caller must check byte counts and offsets before computing a range. Only read initialized bytes and use native byte order. Unaligned scalar access is permitted. Atomics require natural alignment, including eight bytes for `f64`. Synchronize conflicting accesses across workers.
+- A `stack` slot belongs to one function activation. A loop revisits the same slot. Do not let its address escape the frame or exceed the available stack. A `static_zero` site has one mutable region for the program lifetime, including across generic instantiations. Neither requires a free.
+- Literal and embedded data are read-only and live for the program lifetime. Only string literals have a trailing NUL. Embedded data is loaded during code generation with the compiler's file access, so review paths and package only intended content. `minst check` and editor queries do not read the file.
+- An indirect call must use the exact target signature, including vector lane widths and pointer positions. Callbacks cannot capture an environment. Keep every context and buffer alive until the final call returns. A worker that outlives its caller needs independent storage and synchronization.
+- `--memory-check` tracks ordinary Minst owners and instrumented borrows. Raw native addresses have no range, alias, thread-safety or ownership checks.
 
 ## Native arrays lent to Minst
 

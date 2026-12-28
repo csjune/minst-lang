@@ -2243,6 +2243,7 @@ fn ai_spec_is_compact_and_embedded() {
     assert!(AI_SPEC.contains("size_of<T>()"));
     assert!(AI_SPEC.contains("parse<i32>"));
     assert!(AI_SPEC.contains("RAII Drop"));
+    assert!(AI_SPEC.contains("std.native"));
     // Keep the 1-page AI spec compact (~700-1000 tokens, well under 4KB)
     assert!(
         AI_SPEC.len() < 4000,
@@ -14493,4 +14494,281 @@ test "native" { assert plus1(41) == 42 }
                 .starts_with(".minst_out."))
     );
     fs::remove_dir_all(&parent).unwrap();
+}
+
+#[test]
+fn native_storage_preserves_unaligned_values_bits_and_atomic_results() {
+    let mut src = String::from(
+        r#"
+use std.native as mem
+const SIZE: usize = 2 * 64
+fn area() -> usize { return mem.static_zero(SIZE,64) }
+fn main(){
+    let p=mem.stack(SIZE,64)
+    assert p%64==0
+    let z=area()
+    assert z%64==0 && mem.load_u64(z)==0
+    mem.fill(p,15,128)
+    mem.store_i32(p+3,-42)
+    mem.copy(z,p,16)
+    mem.move(z+1,z,16)
+    assert mem.load_i32(area()+4)==-42
+    assert mem.load_u8(z+16)==15
+    let text=mem.literal("πb")
+    assert mem.load_u8(text+2)==98 && mem.load_u8(text+3)==0
+    assert mem.f32_bits(mem.f32_from_bits(2147483648))==2147483648
+    assert mem.f64_bits(mem.f64_from_bits(9221120237041090626))==9221120237041090626
+    mem.store_f32(p+3,-1.25)
+    assert mem.load_f32(p+3)==-1.25
+    mem.store_f64(p+1,3.25)
+    assert mem.load_f64(p+1)==3.25
+    mem.store_f64(p,1.5)
+    assert mem.atomic_fetch_add_f64(p,2.5)==1.5
+    assert mem.load_f64(p)==4.0
+"#,
+    );
+    for t in [
+        "u8", "i8", "i16", "u16", "i32", "u32", "i64", "u64", "isize", "usize",
+    ] {
+        src.push_str(&format!(
+            "    mem.store_{t}(p+1,83)\n    assert mem.load_{t}(p+1)==83\n"
+        ));
+    }
+    for t in ["i32", "i64"] {
+        src.push_str(&format!(
+            r#"
+    mem.atomic_store_{t}(p,1)
+    assert mem.atomic_fetch_add_{t}(p,3)==1
+    assert mem.atomic_compare_exchange_{t}(p,8,11)==4
+    assert mem.atomic_compare_exchange_{t}(p,4,17)==4
+    assert mem.atomic_load_{t}(p)==17
+"#
+        ));
+    }
+    src.push_str("    print(\"native memory ok\")\n}");
+    assert_ownership_modes("memory_ops.ms", &src, "native memory ok\n");
+}
+
+#[test]
+fn native_callback_addresses_reuse_the_declared_abi_across_modules() {
+    let dir = std::env::temp_dir().join(format!("minst_callback_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("ffi.ms"),
+        r#"
+pub extern fn parallel(a:i64,b:i64,chunk:i64,f:ptr,ctx:ptr)="lml_parallel_for"
+pub extern fn pause()="lml_thread_yield"
+pub extern fn length(text:ptr,cap:usize)->usize="lml_strnlen"
+pub fn shift(x:usize)->usize {return x+1}
+"#,
+    )
+    .unwrap();
+    let src = r#"
+use std.native as mem
+use std.thread
+use ffi
+extern fn dispatch(addr:ptr,a:i64,b:i64,chunk:i64,f:ptr,ctx:ptr)=indirect
+extern fn invoke(addr:ptr)=indirect
+extern fn advance(addr:ptr,ctx:ptr)->ptr=indirect
+extern fn allocate(n:usize)->ptr="lml_alloc"
+extern fn release(p:ptr)="lml_free"
+fn add(first:i64,last:i64,worker:i32,ctx:usize) {
+    let _=mem.atomic_fetch_add_i64(ctx,last-first)
+}
+fn main(){
+    let p=mem.stack(8,8)
+    mem.atomic_store_i64(p,0)
+    thread.init_pool(2)
+    dispatch(mem.function(ffi.parallel),0,999,3,mem.function(add),p)
+    invoke(mem.function(ffi.pause))
+    thread.shutdown_pool()
+    let q=allocate(5)
+    mem.copy(q,mem.literal("test"),5)
+    let tail=advance(mem.function(ffi.shift),q)
+    print(mem.atomic_load_i64(p),ffi.length(tail,4))
+    release(q)
+}
+"#;
+    let file = dir.join("run.ms");
+    let name = file.to_str().unwrap();
+    let (stdout, ir) = compile_and_run(name, src);
+    assert_eq!(stdout, "999 3\n");
+    assert!(ir.contains("(i64 %a0, i64 %a1, i32 %a2, ptr %a3)"));
+    assert!(ir.contains("ptrtoint ptr @lml_parallel_for to i64"));
+    assert!(ir.contains("call ptr @lml_alloc(i64 5)"));
+    assert!(!ir.contains("@dispatch("));
+    assert_ownership_modes(name, src, "999 3\n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn native_scalar_and_vector_operations_use_declared_widths_and_lane_order() {
+    let src = r#"
+type Quad {x:f32,y:f32,z:f32,w:f32}
+extern fn fast_exp(x:vector<Quad>)->vector<Quad>="lml_exp4f"
+extern fn absolute(x:vector<Quad>)->vector<Quad>="llvm.fabs.v4f32"
+extern fn maximum(x:vector<Quad>)->f32="llvm.vector.reduce.fmax.v4f32"
+extern fn zeroes(x:u32,poison:bool)->u32="llvm.ctlz.i32"
+extern fn minimum(x:i32,y:i32)->i32="llvm.smin.i32"
+fn main(){
+    let q=absolute(Quad{x:-7.0,y:3.0,z:0.0,w:-1.0})
+    print(q.x,q.y,q.z,q.w,maximum(q),fast_exp(q).z)
+    print(zeroes(1,false),minimum(-2,42))
+}
+"#;
+    assert_ownership_modes("vectors.ms", src, "7 3 0 1 7 1\n31 -2\n");
+}
+
+#[test]
+fn native_embed_resolves_relative_to_its_module_and_preserves_inputs() {
+    let dir = std::env::temp_dir().join(format!("minst_asset_{}", std::process::id()));
+    let sub = dir.join("assets");
+    fs::create_dir_all(&sub).unwrap();
+    let asset = sub.join("values.bin");
+    let bytes = [0u8, 255, 34, 92, 42];
+    fs::write(&asset, bytes).unwrap();
+    fs::write(
+        sub.join("table.ms"),
+        r#"
+use std.native as mem
+pub const ALIGN:usize=64
+pub fn start()->usize{return mem.embed("values.bin",ALIGN)}
+pub fn again()->usize{return mem.embed("values.bin",64)}
+"#,
+    )
+    .unwrap();
+    let src = r#"
+use assets.table
+use std.native as mem
+fn main(){
+    let p=table.start()
+    assert p % table.ALIGN==0
+    assert p==table.again()
+    print(mem.load_u8(p),mem.load_u8(p+1),mem.load_u8(p+2),mem.load_u8(p+3),mem.load_u8(p+4))
+}
+"#;
+    let file = dir.join("app.ms");
+    let name = file.to_str().unwrap();
+    let (stdout, ir) = compile_and_run(name, src);
+    assert_eq!(stdout, "0 255 34 92 42\n");
+    assert_eq!(ir.matches("private constant [5 x i8]").count(), 1);
+    assert_ownership_modes(name, src, &stdout);
+    let opts = minst::CompileOptions::default();
+    let failed = opts.compile_for_output(name, src, Some(&asset));
+    assert!(failed.diagnostics.iter().any(|d| d.code == "E300"));
+    assert_eq!(fs::read(&asset).unwrap(), bytes);
+    fs::remove_file(&asset).unwrap();
+    assert!(check_source(name, src).is_empty());
+    let failed = opts.compile(name, src);
+    assert!(
+        failed
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E304" && d.file.ends_with("table.ms"))
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn native_symbol_aliases_share_abi_checks_including_callback_addresses() {
+    let src = r#"
+use std.native as mem
+extern fn size(s:ptr,n:usize)->usize="lml_strnlen"
+extern fn length(s:ptr,n:usize)->usize="lml_strnlen"
+extern fn invoke(f:ptr,s:ptr,n:usize)->usize=indirect
+fn main(){
+    let p=mem.literal("abc")
+    print(size(p,4),invoke(mem.function(length),p,2))
+}
+"#;
+    let (stdout, ir) = compile_and_run("aliases.ms", src);
+    assert_eq!(stdout, "3 2\n");
+    assert_eq!(ir.matches("declare i64 @lml_strnlen(").count(), 1);
+    let bad = src.replace("fn length(s:ptr", "fn length(s:usize");
+    let result = compile_to_llvm_ir("aliases.ms", &bad);
+    assert!(result.llvm_ir.is_none());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|error| error.code == "E304" && error.message.contains("lml_strnlen"))
+    );
+}
+
+#[test]
+fn native_callbacks_preserve_plain_record_parameters_and_results() {
+    let dir = std::env::temp_dir().join(format!("minst_record_callback_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("records.ms"),
+        r#"
+pub type Narrow { pub x:f32,pub y:f32 }
+pub type Wide { pub x:f64,pub y:f64 }
+pub type Pair { pub a:Narrow,pub b:Wide }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("generate.ms"),
+        r#"
+use records as rec
+pub fn pair32(s:usize)->rec.Narrow {
+ return rec.Narrow{x:s as f32,y:(s*2) as f32}
+}
+pub fn pair64(s:usize)->rec.Wide {
+ return rec.Wide{x:s as f64,y:(s*2) as f64}
+}
+pub fn flip(p:rec.Pair)->rec.Pair {
+ return rec.Pair{a:rec.Narrow{x:p.a.y,y:p.a.x},b:rec.Wide{x:p.b.y,y:p.b.x}}
+}
+"#,
+    )
+    .unwrap();
+    let src = r#"
+use generate as gen
+use records as rec
+use std.native as mem
+extern fn call32(addr:ptr,p:ptr)->rec.Narrow=indirect
+extern fn call64(addr:ptr,p:ptr)->rec.Wide=indirect
+extern fn flip(addr:ptr,p:rec.Pair)->rec.Pair=indirect
+fn main(){
+ let a=call32(mem.function(gen.pair32),13)
+ let b=call64(mem.function(gen.pair64),17)
+ let c=flip(mem.function(gen.flip),rec.Pair{a,b})
+ print(a.x,a.y,b.x,b.y,c.a.x,c.a.y,c.b.x,c.b.y)
+}
+"#;
+    let file = dir.join("main.ms");
+    assert_ownership_modes(file.to_str().unwrap(), src, "13 26 17 34 26 13 34 17\n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn native_fma_preserves_low_product_bits_in_both_precisions() {
+    let src = r#"
+use std.native as mem
+use std.time
+extern fn fused32(a:f32,b:f32,c:f32)->f32="llvm.fma.f32"
+extern fn fused64(a:f64,b:f64,c:f64)->f64="llvm.fma.f64"
+fn check_bits(odd:bool){
+    // (1 + k ulp) * (1 - k ulp) - 1 must keep the product's low bits.
+    let k:u32=if odd {1} else {2}
+    let x=mem.f32_from_bits(0x3f800000+k)
+    let y=mem.f32_from_bits(0x3f800000-2*k)
+    let z=mem.f32_bits(fused32(x,y,-1.0))
+    assert z==if odd {0xa8800000} else {0xa9800000}
+    let n=k as u64
+    let a=mem.f64_from_bits(0x3ff0000000000000+n)
+    let b=mem.f64_from_bits(0x3ff0000000000000-2*n)
+    let c=mem.f64_bits(fused64(a,b,-1.0))
+    assert c==if odd {0xb970000000000000} else {0xb990000000000000}
+}
+fn main(){
+    let odd=time.monotonic_ns()%2!=0
+    check_bits(odd)
+    check_bits(!odd)
+    print("fma ok")
+}
+"#;
+    assert_ownership_modes("fused.ms", src, "fma ok\n");
 }

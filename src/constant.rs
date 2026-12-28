@@ -33,6 +33,10 @@ pub(crate) fn integer_zero(ty: &TypeExpr, expr: &Expr) -> bool {
             && integer(expr, crate::numeric::contextual_int_bounds(name)) == Ok(0))
 }
 
+pub(crate) fn size(expr: &Expr) -> Option<u64> {
+    integer(expr, (0, u64::MAX as i128)).ok().map(|n| n as u64)
+}
+
 fn integer(expr: &Expr, bounds: (i128, i128)) -> Result<i128, &'static str> {
     use BinaryOp::*;
     let eval = |e| integer(e, bounds);

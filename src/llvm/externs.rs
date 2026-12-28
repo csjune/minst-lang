@@ -17,6 +17,14 @@ pub(super) struct Declaration {
     source: Option<(String, Span, Vec<ParamMode>)>,
 }
 
+struct ExternalSignature<'a> {
+    param_tys: Vec<IrType>,
+    ret_ty: IrType,
+    layouts: Vec<String>,
+    result_layout: String,
+    symbol: Option<&'a str>,
+}
+
 impl LlvmCodegen<'_> {
     pub(super) fn ensure_decl(&mut self, symbol: &str, line: &str) {
         self.register_declaration(symbol, line, None, false);
@@ -96,13 +104,78 @@ impl LlvmCodegen<'_> {
         ));
     }
 
-    pub(super) fn emit_extern_call(
-        &mut self,
+    fn external_layout(&self, ty: &IrType, abi: ExternalAbi) -> String {
+        match abi {
+            ExternalAbi::Value => ty.llvm_ret_ty(),
+            ExternalAbi::Pointer => "ptr".into(),
+            ExternalAbi::Vector => {
+                let IrType::Struct(key) = ty else {
+                    unreachable!("checked vector")
+                };
+                let fields = &self.struct_layouts[key].field_types;
+                format!("<{} x {}>", fields.len(), fields[0].1.llvm_val_ty())
+            }
+        }
+    }
+
+    // Vector parameters are ordinary homogeneous Minst records at every
+    // source-level call site. Repack lanes without a host-dependent ABI cast.
+    fn convert_external(
+        &self,
         fb: &mut FnBuilder,
+        value: &str,
+        ty: &IrType,
+        abi: ExternalAbi,
+        outbound: bool,
+    ) -> String {
+        match abi {
+            ExternalAbi::Value => value.to_owned(),
+            ExternalAbi::Pointer => {
+                let result = fb.tmp();
+                if outbound {
+                    fb.emit(format!("{result} = inttoptr i64 {value} to ptr"));
+                } else {
+                    fb.emit(format!("{result} = ptrtoint ptr {value} to i64"));
+                }
+                result
+            }
+            ExternalAbi::Vector => {
+                let IrType::Struct(key) = ty else {
+                    unreachable!("checked vector")
+                };
+                let fields = &self.struct_layouts[key].field_types;
+                let lane = fields[0].1.llvm_val_ty();
+                let record = ty.llvm_val_ty();
+                let vector = self.external_layout(ty, abi);
+                let mut result = String::from("poison");
+                for i in 0..fields.len() {
+                    let scalar = fb.tmp();
+                    let next = fb.tmp();
+                    if outbound {
+                        fb.emit(format!("{scalar} = extractvalue {record} {value}, {i}"));
+                        fb.emit(format!(
+                            "{next} = insertelement {vector} {result}, {lane} {scalar}, i32 {i}"
+                        ));
+                    } else {
+                        fb.emit(format!(
+                            "{scalar} = extractelement {vector} {value}, i32 {i}"
+                        ));
+                        fb.emit(format!(
+                            "{next} = insertvalue {record} {result}, {lane} {scalar}, {i}"
+                        ));
+                    }
+                    result = next;
+                }
+                result
+            }
+        }
+    }
+
+    fn external_signature<'a>(
+        &mut self,
         module: &str,
-        ef: &ExternFnDecl,
-        inputs: ExternalInputs<'_>,
-    ) -> (String, IrType) {
+        ef: &'a ExternFnDecl,
+    ) -> ExternalSignature<'a> {
         let empty = HashMap::new();
         let param_tys: Vec<_> = ef
             .params
@@ -120,24 +193,150 @@ impl LlvmCodegen<'_> {
             .params
             .iter()
             .zip(&param_tys)
-            .map(|(p, ty)| {
+            .zip(&ef.param_abi)
+            .map(|((p, ty), abi)| {
                 if p.mode == ParamMode::Mut {
                     "ptr".to_string()
-                } else {
+                } else if *abi == ExternalAbi::Value {
                     ty.llvm_val_ty()
+                } else {
+                    self.external_layout(ty, *abi)
                 }
             })
             .collect();
-        let decl_line = format!(
-            "declare {} @{}({}) nounwind",
-            ret_ty.llvm_ret_ty(),
-            ef.name,
-            layouts.join(", ")
-        );
-        if !self.emitted_helpers.contains(&ef.name) {
-            self.register_declaration(&ef.name, &decl_line, Some((module, ef)), false);
+        let result_layout = self.external_layout(&ret_ty, ef.result_abi);
+        let symbol = match &ef.target {
+            ExternalTarget::Direct => Some(ef.name.as_str()),
+            ExternalTarget::Symbol(name) => Some(name.as_str()),
+            ExternalTarget::Indirect => None,
+        };
+        if let Some(name) = symbol
+            && module != "std.native"
+            && !self.emitted_helpers.contains(name)
+        {
+            let decl_line = format!(
+                "declare {result_layout} @{name}({}) nounwind",
+                layouts.join(", ")
+            );
+            self.register_declaration(name, &decl_line, Some((module, ef)), false);
         }
 
+        ExternalSignature {
+            param_tys,
+            ret_ty,
+            layouts,
+            result_layout,
+            symbol,
+        }
+    }
+
+    /// A native callback can cross an ABI that expects a pointer for its
+    /// context. Preserve the source function's normal integer ABI internally.
+    pub(super) fn callback_address(&mut self, module: &str, name: &str) -> String {
+        let key = (module.to_owned(), name.to_owned());
+        if let Some(ef) = self.mod_extern_decls.get(&key).cloned() {
+            let signature = self.external_signature(module, &ef);
+            return format!("@{}", signature.symbol.expect("checked direct symbol"));
+        }
+        let function = mangle_fn_name(module, name);
+        let decl = &self.mod_fn_decls[&key];
+        let (params, ret, span) = (decl.params.clone(), decl.ret_ty.clone(), decl.span);
+        let empty = HashMap::new();
+        let params = params
+            .iter()
+            .map(|p| self.resolve_type_in_mod(module, &p.ty, &empty))
+            .collect::<Vec<_>>();
+        let ret = ret
+            .as_ref()
+            .map(|ty| self.resolve_type_in_mod(module, ty, &empty))
+            .unwrap_or(IrType::Unit);
+        self.check_external_layout(&params, &ret, span);
+        let pointer = IrType::Int(IntKind::Usize);
+        if ret != pointer && params.iter().all(|ty| ty != &pointer && ty.is_copy()) {
+            return format!("@{function}");
+        }
+        let adapter = format!("__minst_callback.{function}");
+        if self.emitted_helpers.insert(adapter.clone()) {
+            let mut fb = FnBuilder::new(ret.clone());
+            let mut signature = Vec::new();
+            let mut actual = Vec::new();
+            for (i, ty) in params.iter().enumerate() {
+                let arg = format!("%a{i}");
+                if ty == &pointer {
+                    signature.push(format!("ptr {arg}"));
+                    let int = self.convert_external(&mut fb, &arg, ty, ExternalAbi::Pointer, false);
+                    actual.push(format!("i64 {int}"));
+                } else if !ty.is_copy() {
+                    // A native record crosses the boundary by value. A
+                    // read-only Minst parameter borrows it for this call.
+                    let layout = ty.llvm_val_ty();
+                    signature.push(format!("{layout} {arg}"));
+                    let slot = fb.alloca("callback", &layout);
+                    fb.store_value(ty, &arg, &slot);
+                    actual.push(format!("ptr {slot}"));
+                } else {
+                    let param = format!("{} {arg}", ty.llvm_val_ty());
+                    signature.push(param.clone());
+                    actual.push(param);
+                }
+            }
+            let call = format!(
+                "call {} @{function}({})",
+                ret.llvm_ret_ty(),
+                actual.join(", ")
+            );
+            let layout = if ret == IrType::Unit {
+                fb.emit(call);
+                fb.emit("ret void".into());
+                "void".to_string()
+            } else {
+                let v = fb.tmp();
+                fb.emit(format!("{v} = {call}"));
+                if ret == pointer {
+                    let ptr = self.convert_external(&mut fb, &v, &ret, ExternalAbi::Pointer, true);
+                    fb.emit(format!("ret ptr {ptr}"));
+                    "ptr".to_string()
+                } else {
+                    fb.emit(format!("ret {} {v}", ret.llvm_ret_ty()));
+                    ret.llvm_ret_ty()
+                }
+            };
+            self.finish_function(
+                format!(
+                    "define internal {layout} @{adapter}({}) nounwind",
+                    signature.join(", ")
+                ),
+                &fb,
+            );
+        }
+        format!("@{adapter}")
+    }
+
+    pub(super) fn emit_extern_call(
+        &mut self,
+        fb: &mut FnBuilder,
+        module: &str,
+        ef: &ExternFnDecl,
+        inputs: ExternalInputs<'_>,
+    ) -> (String, IrType) {
+        if module == "std.native"
+            && let ExternalInputs::Expressions(args) = &inputs
+            && let Some(arg) = args.first()
+            && let Some(address) = self
+                .plan
+                .get(&self.current_mod)
+                .and_then(|m| m.native_addresses.get(&arg.expr.id()))
+                .cloned()
+        {
+            return self.native_address(fb, arg.expr.id(), arg.span, address);
+        }
+        let ExternalSignature {
+            param_tys,
+            ret_ty,
+            layouts,
+            result_layout,
+            symbol,
+        } = self.external_signature(module, ef);
         let mut cleanup = Vec::new();
         let mut values = Vec::with_capacity(param_tys.len());
         match inputs {
@@ -188,20 +387,40 @@ impl LlvmCodegen<'_> {
             }
         }
 
+        if module == "std.native" {
+            let v = self.native_operation(fb, ef, &values, &layouts, &ret_ty);
+            self.release_read_args(fb, cleanup);
+            return (v, ret_ty);
+        }
+
+        for (i, value) in values.iter_mut().enumerate() {
+            if ef.param_abi[i] != ExternalAbi::Value {
+                *value = self.convert_external(fb, value, &param_tys[i], ef.param_abi[i], true);
+            }
+        }
+        let (callee, offset) = match symbol {
+            Some(name) => (format!("@{name}"), 0),
+            None => (values[0].clone(), 1),
+        };
         let args = layouts
             .iter()
             .zip(values)
+            .skip(offset)
             .map(|(layout, value)| format!("{layout} {value}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let call = format!("call {} @{}({args})", ret_ty.llvm_ret_ty(), ef.name);
+        let call = format!("call {result_layout} {callee}({args})");
         let result = if ret_ty == IrType::Unit {
             fb.emit(call);
             "0".to_string()
         } else {
             let result = fb.tmp();
             fb.emit(format!("{result} = {call}"));
-            result
+            if ef.result_abi == ExternalAbi::Value {
+                result
+            } else {
+                self.convert_external(fb, &result, &ret_ty, ef.result_abi, false)
+            }
         };
         self.release_read_args(fb, cleanup);
         (result, ret_ty)

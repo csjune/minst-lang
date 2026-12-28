@@ -136,8 +136,9 @@ impl CompileOptions {
         if !diagnostics.is_empty() {
             return failed(diagnostics);
         }
-        if let Some(output) = output
-            && let Some(input) = conflicting_input(&loaded, output)
+        let destination = output.map(|path| (path, output_matches(path)));
+        if let Some((output, matches)) = &destination
+            && let Some(input) = conflicting_input(&loaded, matches)
         {
             return failed(vec![Diagnostic::error(
                 "E300",
@@ -153,6 +154,20 @@ impl CompileOptions {
         let (_, diagnostics, plan) = checker::analyze(&loaded, false);
         if !diagnostics.is_empty() {
             return failed(diagnostics);
+        }
+        if let Some((output, matches)) = destination
+            && let Some((module, path)) = conflicting_asset(&loaded, &plan, &matches)
+        {
+            return failed(vec![Diagnostic::error(
+                "E300",
+                module,
+                diagnostic::Span::new(1, 1, 0, 0),
+                format!(
+                    "output `{}` would overwrite embedded file `{}`",
+                    output.display(),
+                    path.display()
+                ),
+            )]);
         }
         let codegen = LlvmCodegen::new_loaded(file, &loaded)
             .with_plan(plan)
@@ -178,8 +193,29 @@ impl CompileOptions {
     }
 }
 
-fn conflicting_input<'a>(loaded: &'a module::LoadedProgram, output: &Path) -> Option<&'a str> {
-    let matches = output_matches(output);
+fn conflicting_asset<'a>(
+    loaded: &'a module::LoadedProgram,
+    plan: &'a typed::ProgramPlan,
+    matches: impl Fn(&Path) -> bool,
+) -> Option<(&'a str, &'a Path)> {
+    loaded.modules.iter().find_map(|module| {
+        let scope = plan.get(&module.id)?;
+        scope
+            .native_addresses
+            .values()
+            .find_map(|address| match address {
+                typed::NativeAddress::Embed { path, .. } if matches(path) => {
+                    Some((module.file.as_str(), path.as_path()))
+                }
+                _ => None,
+            })
+    })
+}
+
+fn conflicting_input(
+    loaded: &module::LoadedProgram,
+    matches: impl Fn(&Path) -> bool,
+) -> Option<&str> {
     loaded
         .modules
         .iter()

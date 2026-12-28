@@ -1,7 +1,10 @@
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
-use crate::ast::{ExternFnDecl, FnDecl, Item, Param, ParamMode, Receiver, TypeDecl, TypeExpr};
+use crate::ast::{
+    ExternFnDecl, ExternalAbi, ExternalTarget, FnDecl, Item, Param, ParamMode, Receiver, TypeDecl,
+    TypeExpr,
+};
 use crate::checker::format_type_expr;
 use crate::diagnostic::{Diagnostic, Severity, Span};
 use crate::json::{JsonVal, parse_json};
@@ -534,7 +537,7 @@ fn format_module_item_hover(
             Item::ExternFn(ef) if ef.name == name => {
                 return Some(format!(
                     "```minst\n{mod_prefix}{}\n```",
-                    extern_signature_parts(ef).0
+                    extern_signature_parts(loaded, m, ef).0
                 ));
             }
             Item::Type(t) if t.name == name => {
@@ -694,7 +697,7 @@ fn handle_completion(state: &LspState, params: &JsonVal) -> Vec<JsonVal> {
                     items.push(completion_item(
                         &f.name,
                         3,
-                        Some(&extern_signature_parts(f).0),
+                        Some(&extern_signature_parts(loaded, entry, f).0),
                     ));
                 }
                 Item::Type(t) => {
@@ -864,7 +867,7 @@ fn module_public_completions(loaded: &LoadedProgram, m: &LoadedModule) -> Vec<Js
                 out.push(completion_item(
                     &f.name,
                     3,
-                    Some(&extern_signature_parts(f).0),
+                    Some(&extern_signature_parts(loaded, m, f).0),
                 ));
             }
             Item::Type(t) if t.is_pub => {
@@ -1548,7 +1551,9 @@ fn resolve_signature(
                 Item::Fn(f) if f.is_pub && f.name == name => {
                     Some(document_signature(loaded, target, f))
                 }
-                Item::ExternFn(f) if f.is_pub && f.name == name => Some(extern_signature_parts(f)),
+                Item::ExternFn(f) if f.is_pub && f.name == name => {
+                    Some(extern_signature_parts(loaded, target, f))
+                }
                 _ => None,
             });
         }
@@ -1582,7 +1587,9 @@ fn resolve_signature(
         for item in &entry.program.items {
             match item {
                 Item::Fn(f) if f.name == name => return Some(fn_decl_signature_parts(f)),
-                Item::ExternFn(f) if f.name == name => return Some(extern_signature_parts(f)),
+                Item::ExternFn(f) if f.name == name => {
+                    return Some(extern_signature_parts(loaded, entry, f));
+                }
                 _ => {}
             }
         }
@@ -1640,8 +1647,12 @@ fn resolve_signature(
     ))
 }
 
-fn format_param(p: &Param) -> String {
-    format_param_type(p, format_type_expr(&p.ty))
+fn external_type(ty: &TypeExpr, abi: ExternalAbi) -> String {
+    match abi {
+        ExternalAbi::Value => format_type_expr(ty),
+        ExternalAbi::Pointer => "ptr".into(),
+        ExternalAbi::Vector => format!("vector<{}>", format_type_expr(ty)),
+    }
 }
 
 fn format_param_type(p: &Param, ty: String) -> String {
@@ -1653,16 +1664,43 @@ fn format_param_type(p: &Param, ty: String) -> String {
     format!("{mode}{}: {ty}", p.name)
 }
 
-fn extern_signature_parts(f: &ExternFnDecl) -> (String, Vec<String>) {
+fn extern_signature_parts(
+    loaded: &LoadedProgram,
+    module: &LoadedModule,
+    f: &ExternFnDecl,
+) -> (String, Vec<String>) {
+    // The checker consumes a name here. The placeholder in the embedded
+    // declaration describes its lowered storage, not a source argument.
+    if module.id == "std.native" && f.name == "function" {
+        return (
+            "pub fn function(function_name) -> usize".into(),
+            vec!["function_name".into()],
+        );
+    }
+    let display = |ty: &TypeExpr, abi| external_type(&document_type(loaded, module, ty), abi);
     let vis = if f.is_pub { "pub " } else { "" };
-    let params: Vec<_> = f.params.iter().map(format_param).collect();
+    let params: Vec<_> = f
+        .params
+        .iter()
+        .zip(&f.param_abi)
+        .map(|(p, abi)| format_param_type(p, display(&p.ty, *abi)))
+        .collect();
     let ret = f
         .ret_ty
         .as_ref()
-        .map(|r| format!(" -> {}", format_type_expr(r)))
+        .map(|r| format!(" -> {}", display(r, f.result_abi)))
         .unwrap_or_default();
+    let target = match &f.target {
+        ExternalTarget::Direct => String::new(),
+        ExternalTarget::Symbol(s) => format!(" = {s:?}"),
+        ExternalTarget::Indirect => " = indirect".into(),
+    };
     (
-        format!("{vis}extern fn {}({}){ret}", f.name, params.join(", ")),
+        format!(
+            "{vis}extern fn {}({}){ret}{target}",
+            f.name,
+            params.join(", ")
+        ),
         params,
     )
 }

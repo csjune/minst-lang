@@ -280,6 +280,21 @@ Writes, moves and reallocation of a collection while it is being traversed by a 
 - **Zero-CRT LLVM FFI**: `extern fn lml_sin(x: f64) -> f64` declares an external LLVM IR symbol linked directly against `lml-std` or custom `.ll` units with zero C header or libc dependency.
 - **Entrypoint & Tests**: `fn main()` (exits 0) or `fn main() -> Result<(), str>` (returns `ok(())` to exit 0, or `err(msg)` to write `error: <msg>\n` to stderr via `@lml_stderr_write` and exit 1); `test "name" [(parameters)] [-> Result<(), str>] { ... }` defines built-in unit tests ignored by normal builds and executed in isolated subprocesses by `minst test`. The root `main` is parameterless and nongeneric. A test may declare named read-only integer and boolean parameters to generate inputs. Direct calls to `main()` return its declared value, including from tests. Only the program entry point converts the result to an exit status.
 
+### Trusted native interfaces
+
+```minst
+type Pair { x: f32, y: f32 }
+extern fn length(text: ptr, cap: usize) -> usize = "lml_strnlen"
+extern fn absolute(v: vector<Pair>) -> vector<Pair> = "llvm.fabs.v2f32"
+extern fn invoke(address: ptr, context: ptr, value: i32) -> i32 = indirect
+```
+
+- An external declaration can select a symbol with a plain string. Names start with an ASCII letter or `_` and may continue with letters, digits, `_`, `.` or `$`. Runtime and compiler symbols are reserved. Without an alias the function name is the symbol.
+- At the top level of an external parameter or result, `ptr` passes a Minst `usize` as an LLVM pointer. Plain `usize` passes an integer. A `vector<R>` takes or returns the Minst record `R` and packs lanes in field order. Use a nongeneric record with 2, 4, 8, 16, 32 or 64 identical integer or float fields and no custom destructor. A plain record uses its ordinary aggregate layout. Both ABI annotations require read-only parameters.
+- `= indirect` calls the first parameter as a function pointer and sends only the remaining arguments. The caller must match the exact ABI and keep the context alive. `std.native.function` takes a named Minst function or direct external declaration. Parameters must be read-only. Inputs and results can be scalars or plain nongeneric records whose fields recursively meet this rule. The callback ABI passes records by value and forbids custom destructors and owned storage. Normal Minst callbacks pass each `usize` as `ptr` at this boundary. Direct extern addresses keep their declared ABI. These integer addresses carry no lifetime or ownership information.
+- LLVM intrinsic aliases are checked against the operation, scalar or vector suffix, parameter list and result. For example, `llvm.fma.f64` takes three `f64` operands and `llvm.vector.reduce.fmax.v4f32` returns one `f32`. `llvm.ctlz` and `llvm.cttz` require a literal boolean flag. Pass `false` when zero is a valid input. Target features and Zero-CRT runtime support determine which operations can link.
+- `use std.native as mem` enables explicit raw storage and byte-level operations. The caller must provide valid initialized ranges, respect alignment and lifetimes, and synchronize shared access. `--memory-check` cannot verify data behind integer addresses. See [native contracts](ffi-safety.md), `minst spec std` and [the example](../examples/native.ms).
+
 ### API naming
 
 Use `snake_case` for functions and methods and `UPPER_SNAKE_CASE` for module constants. `minst lint` reports spelling violations as non-fatal `W202` and `W203` warnings; it allows digits and one leading underscore, and skips external ABI declarations. These conventions do not change `check` or compilation. Choose names by purpose, not just by return type:
@@ -306,6 +321,7 @@ All 22 module sources are embedded in the compiler (`std/*.ms`). An explicit `us
 | `std.fs` | Tier 1 · `lml/fs` Zero-CRT | `exists`, `is_file`, `is_dir`, `read_text`, `write_text`, `append_text`, `list_dir`, `config_dir`, `create_dir_all`, `remove`, `rename` |
 | `std.path` | Tier 1 · `lml/fs` Zero-CRT | `join`, `dirname`, `basename`, `stem`, `is_absolute` |
 | `std.env` | Tier 1 · `lml/core` + `lml/fs` + `lml/cli` | `args`, `get`, `cwd`, `exe_path`, `exit` |
+| `std.native` | Trusted compiler operations | `stack`, `static_zero`, `embed`, `literal`, `function`, scalar loads and stores, `copy`, `move`, `fill`, float bits and atomics |
 | `std.math` | Tier 1 · `lml/math` (`extern fn`) | `checked_add`, `checked_mul`, `PI`, `E`, `sqrt`, `abs`, `abs_i64`, `floor`, `ceil`, `trunc`, `round`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`, `pow`, `hypot`, `fmod`, `min`, `max`, `clamp` |
 | `std.io` | Tier 2 · buffered `lml/cli` | `write`, `writeln`, `ewrite`, `ewriteln`, `read_all`, `read_line` |
 | `std.time` | Tier 2 · `lml/thread` (`extern fn`) | `monotonic_ns`, `monotonic_ms`, `monotonic_sec`, `elapsed_ms`, `sleep_ns`, `sleep_ms` |

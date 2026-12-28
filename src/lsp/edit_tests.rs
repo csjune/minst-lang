@@ -895,3 +895,68 @@ fn member_queries_follow_tokens_through_comments_continuations_and_interpolation
             .any(|v| v.get_str("label") == Some("str"))
     );
 }
+
+#[test]
+fn external_abi_spellings_survive_signature_help_completion_and_hover() {
+    for target in ["indirect", "\"convert_ffi\""] {
+        let label = format!("extern fn convert(p: ptr, v: vector<Pair>) -> ptr = {target}");
+        let src = format!(
+            "type Pair {{ x:f32, y:f32 }}\n{label}\nfn main(){{print(convert(0, Pair{{x:1.0,y:2.0}}))}}"
+        );
+        let (_, state, call) = query(&src.replace("0, Pair", "0, |Pair"), "");
+        let help = handle_signature_help(&state, &call).unwrap();
+        assert_eq!(help.get_i64("activeParameter"), Some(1));
+        let sig = &help.get("signatures").unwrap().as_arr().unwrap()[0];
+        assert_eq!(sig.get_str("label"), Some(label.as_str()));
+        let args = sig.get("parameters").unwrap().as_arr().unwrap();
+        assert_eq!(args[0].get_str("label"), Some("p: ptr"));
+        assert_eq!(args[1].get_str("label"), Some("v: vector<Pair>"));
+        let (_, _, at) = query(&src.replace("convert(0,", "con|vert(0,"), "");
+        assert!(
+            handle_completion(&state, &at)
+                .iter()
+                .any(|i| i.get_str("detail") == Some(label.as_str()))
+        );
+        let hover = handle_hover(&state, &at).unwrap();
+        assert!(
+            hover
+                .get("contents")
+                .unwrap()
+                .get_str("value")
+                .unwrap()
+                .contains(&label)
+        );
+        assert_eq!(
+            handle_definition(&state, &at).unwrap().get_str("uri"),
+            Some(URI)
+        );
+    }
+}
+
+#[test]
+fn native_editor_projects_imported_vector_names_and_named_callback_operands() {
+    let src = "use std.native as mem\nuse shared as api\nfn main(){let addr=mem.function(api.flip)\nlet v=api.flip(api.Pair{x:1.0,y:2.0})}";
+    let (_, mut state, at) = query(&src.replace("(api.flip)", "(|api.flip)"), "");
+    state.open(&mut Vec::new(), "file:///shared.ms",
+        "pub type Pair{pub x:f32,pub y:f32}\npub extern fn flip(x:vector<Pair>)->vector<Pair>=\"flip_pair\"",Some(1)).unwrap();
+    let signature = |at: &JsonVal| {
+        let help = handle_signature_help(&state, at).unwrap();
+        let sig = &help.get("signatures").unwrap().as_arr().unwrap()[0];
+        sig.get_str("label").unwrap().to_owned()
+    };
+    assert_eq!(signature(&at), "pub fn function(function_name) -> usize");
+    let (_, _, call) = query(&src.replace("api.flip(api.Pair", "api.flip(|api.Pair"), "");
+    assert_eq!(
+        signature(&call),
+        "pub extern fn flip(x: vector<api.Pair>) -> vector<api.Pair> = \"flip_pair\""
+    );
+    let (_, _, at) = query(&src.replace("(api.flip)", "(api.fl|ip)"), "");
+    assert_eq!(
+        handle_definition(&state, &at).unwrap().get_str("uri"),
+        Some("file:///shared.ms")
+    );
+    rename(
+        "use std.native as mem\nfn step(x:i32)->i32{return x+1}\nfn main(){print(mem.function(st|ep))}",
+        "use std.native as mem\nfn value(x:i32)->i32{return x+1}\nfn main(){print(mem.function(value))}",
+    );
+}

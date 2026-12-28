@@ -70,10 +70,27 @@ impl UseDecl {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalAbi {
+    Value,
+    Pointer,
+    Vector,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExternalTarget {
+    Direct,
+    Symbol(String),
+    Indirect,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExternFnDecl {
     pub is_pub: bool,
     pub name: String,
+    pub target: ExternalTarget,
+    pub param_abi: Vec<ExternalAbi>,
+    pub result_abi: ExternalAbi,
     pub params: Vec<Param>,
     pub ret_ty: Option<TypeExpr>,
     pub span: Span,
