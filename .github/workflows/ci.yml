@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout minst-lang
+        uses: actions/checkout@v4
+
+      - name: Install LLVM 23 toolchain & OpenSSL
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y clang-23 lld-23 llvm-23 libssl-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Check all Rust targets with Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Bootstrap lml with its lockfile, then fetch latest runtime sources
+        run: |
+          mkdir -p "$RUNNER_TEMP/lml-pkg"
+          cd "$RUNNER_TEMP/lml-pkg"
+          git clone --depth 1 https://github.com/lml-pkg/lml.git lml
+          # The bootstrap prefers a sibling lml-std checkout over lml.lock.
+          (cd lml && PATH="/usr/lib/llvm-23/bin:$PATH" ./bootstrap.sh)
+          git clone --depth 1 https://github.com/lml-pkg/lml-std.git lml-std
+          git clone --depth 1 https://github.com/lml-pkg/lml-ext.git lml-ext
+          for name in lml lml-std lml-ext; do
+            git -C "$name" log -1 --format="$name %H"
+          done
+
+      - name: Verify ai-spec.md size budget (< 4000 bytes)
+        run: |
+          SIZE=$(wc -c < docs/ai-spec.md)
+          echo "docs/ai-spec.md size: ${SIZE} bytes"
+          test "$SIZE" -lt 4000
+
+      - name: Run Rust, Zero-CRT and 5-target lml lint --abi tests
+        env:
+          LLVM_BIN: /usr/lib/llvm-23/bin
+          LML_BIN: ${{ runner.temp }}/lml-pkg/lml/build/lml
+          LML_STD_DIR: ${{ runner.temp }}/lml-pkg/lml-std
+          LML_EXT_DIR: ${{ runner.temp }}/lml-pkg/lml-ext
+        run: |
+          cargo test --locked
+
+      - name: Verify canonical formatting & embedded example tests
+        env:
+          LLVM_BIN: /usr/lib/llvm-23/bin
+          LML_BIN: ${{ runner.temp }}/lml-pkg/lml/build/lml
+          LML_STD_DIR: ${{ runner.temp }}/lml-pkg/lml-std
+          LML_EXT_DIR: ${{ runner.temp }}/lml-pkg/lml-ext
+        run: |
+          cargo run -- fmt examples/ std/ --check
+          cargo run -- test examples/ --format json
+
+  windows-build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout minst-lang
+        uses: actions/checkout@v4
+
+      - name: Cache LLVM 23.1.7 (Windows x64)
+        uses: actions/cache@v4
+        with:
+          path: C:\llvm-23
+          key: llvm-23.1.7-win-x64
+
+      - name: Install LLVM 23.1.7 (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not (Test-Path "C:\llvm-23\bin\clang.exe")) {
+            New-Item -ItemType Directory -Force -Path "C:\llvm-23" | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP "llvm-23.1.7-win-x64.tar.xz"
+            curl.exe -fsSL --retry 5 --retry-all-errors -o $archive "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.xz"
+            tar.exe -xf $archive --strip-components=1 -C "C:\llvm-23"
+            Remove-Item -Force $archive
+          }
+          "C:\llvm-23\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Bootstrap lml.exe with its lockfile, then fetch latest runtime sources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pkg = Join-Path $env:RUNNER_TEMP "lml-pkg"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          git clone --depth 1 https://github.com/lml-pkg/lml.git (Join-Path $pkg "lml")
+          # The bootstrap prefers a sibling lml-std checkout over lml.lock.
+          Push-Location (Join-Path $pkg "lml")
+          try {
+            .\bootstrap.ps1
+          } finally {
+            Pop-Location
+          }
+          git clone --depth 1 https://github.com/lml-pkg/lml-std.git (Join-Path $pkg "lml-std")
+          git clone --depth 1 https://github.com/lml-pkg/lml-ext.git (Join-Path $pkg "lml-ext")
+          foreach ($name in "lml", "lml-std", "lml-ext") {
+            git -C (Join-Path $pkg $name) log -1 --format="$name %H"
+          }
+
+      - name: Verify ai-spec.md size budget (< 4000 bytes)
+        shell: pwsh
+        run: |
+          $size = (Get-Item docs\ai-spec.md).Length
+          Write-Host "docs/ai-spec.md size: $size bytes"
+          if ($size -ge 4000) { throw "docs/ai-spec.md exceeded 4000 bytes" }
+
+      - name: Run Rust, Windows Zero-CRT and 5-target lml lint --abi tests
+        shell: pwsh
+        env:
+          LLVM_BIN: C:\llvm-23\bin
+          LML_BIN: ${{ runner.temp }}\lml-pkg\lml\build\lml.exe
+          LML_STD_DIR: ${{ runner.temp }}\lml-pkg\lml-std
+          LML_EXT_DIR: ${{ runner.temp }}\lml-pkg\lml-ext
+        run: |
+          cargo test --locked
+
+      - name: Verify canonical formatting & embedded example tests
+        shell: pwsh
+        env:
+          LLVM_BIN: C:\llvm-23\bin
+          LML_BIN: ${{ runner.temp }}\lml-pkg\lml\build\lml.exe
+          LML_STD_DIR: ${{ runner.temp }}\lml-pkg\lml-std
+          LML_EXT_DIR: ${{ runner.temp }}\lml-pkg\lml-ext
+        run: |
+          cargo run -- fmt examples/ std/ --check
+          cargo run -- test examples/ --format json

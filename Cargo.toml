@@ -1,0 +1,15 @@
+[package]
+name = "minst"
+version = "0.2.0"
+edition = "2024"
+description = "Minimal, safe, AI-agent-friendly Rust-inspired programming language"
+
+[lib]
+name = "minst"
+path = "src/lib.rs"
+
+[[bin]]
+name = "minst"
+path = "src/main.rs"
+
+[dependencies]
