@@ -14670,6 +14670,59 @@ fn main(){
 }
 
 #[test]
+fn project_native_commands_check_generated_ir_against_all_inputs() {
+    let dir = std::env::temp_dir().join(format!("minst_stage_inputs_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    minst::lml::init_project(&dir, "demo").unwrap();
+    let src = dir.join("src");
+    let app = src.join("app.ll");
+    let main = src.join("main.ms");
+    let check = |kind: &str| {
+        let before = fs::read(&app).unwrap();
+        for command in ["build", "run"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_minst"))
+                .current_dir(&dir)
+                .args([command, "--format", "json"])
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                !out.status.success() && text.contains(r#""code":"E300""#) && text.contains(kind),
+                "{command}: {text}"
+            );
+            assert_eq!(fs::read(&app).unwrap(), before);
+        }
+    };
+    fs::write(&app, b"asset").unwrap();
+    fs::write(&main, "use data\nfn main(){print(data.first())}").unwrap();
+    fs::write(
+        src.join("data.ms"),
+        r#"use std.native as mem
+pub fn first()->u8 {return mem.load_u8(mem.embed("../src/app.ll",1))}"#,
+    )
+    .unwrap();
+    check("embedded file");
+    // Emitting elsewhere does not stage application IR.
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_minst"))
+            .current_dir(&dir)
+            .args(["emit", "-o", "other.ll"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(fs::read(&app).unwrap(), b"asset");
+    #[cfg(unix)]
+    {
+        fs::write(&app, "fn main(){}").unwrap();
+        fs::remove_file(&main).unwrap();
+        std::os::unix::fs::symlink(&app, &main).unwrap();
+        check("source file");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn native_symbol_aliases_share_abi_checks_including_callback_addresses() {
     let src = r#"
 use std.native as mem

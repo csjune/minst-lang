@@ -6,7 +6,7 @@ No lifetimes, no macros, `::`, `;` or `use *`.
 - `.ms`, `//`, `/* */`. Newline ends statements unless `. ?. |> ??` follow.
 - `use std.cli`, `use geo.point as pt` (entry-relative, scoped). `cli.parse_with(argv,["o"])`.
 - `pub` exports. `pub const N:u32=0xFF*1_000` (`pt.N`), `0b10`, `1.5e-3`. Trusted `std.native`, `extern fn` (`ptr`, `vector<R>`).
-- `test "x"{assert true}` (or `-> Result<(),str>`). `test "p"(x:u8,b:bool)` stops at failure. `--seed --cases --replay`. `--stats` allocs/copies.
+- `test "x"{assert true}` (or `-> Result<(),str>`). `test "p"(x:u8,b:bool)` fails fast. `--seed --cases --replay`. `--stats` allocs/copies.
 
 ## Types
 - `let` immutable, `var` mutable. Unit `()`. Literals adapt widths. Cast `as`.
@@ -44,4 +44,4 @@ No lifetimes, no macros, `::`, `;` or `use *`.
 - `filter_map(some(_?))`, `map(_.name)`, `x?.n`, `x?.f<T>()`. `list.zip(xs,ys)?` pairs equal lengths.
 - `f<t>(x)`, `(p.f<a,b>)(x)`, `Map<str,u8>.new()`, `parse<i32>(s)` int/finite float/bool.
 - `get(xs,i)`, `get(m,k)`, `is_empty(x)`, `contains(x,v)`, `size_of<T>()`, `clone(x)`.
-- CLI `minst init|check|lint|emit|build|run|test|fmt|lsp|spec [std]` (`lml.json`, `--filter`, `fmt --check`, `--target`, `--format json`, `--memory-check`).
+- `minst init|check|lint|emit|build|run|test|fmt|lsp|spec [std]` (`lml.json`, `src/app.ll`, `--filter`, `fmt --check`, `--target --format json --memory-check`).

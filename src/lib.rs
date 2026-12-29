@@ -89,7 +89,18 @@ impl CompileOptions {
         source: &str,
         output: Option<&Path>,
     ) -> CompileOutput {
-        self.lower(file, load_program(file, source), Entry::Program, output)
+        self.compile_for_outputs(file, source, output)
+    }
+
+    /// Native projects publish both the generated application module and a
+    /// binary. Check both destinations against the same loaded input snapshot.
+    pub fn compile_for_outputs<'a>(
+        self,
+        file: &str,
+        source: &str,
+        outputs: impl IntoIterator<Item = &'a Path>,
+    ) -> CompileOutput {
+        self.lower(file, load_program(file, source), Entry::Program, outputs)
             .0
     }
 
@@ -114,15 +125,15 @@ impl CompileOptions {
             None,
             module::read_disk,
         );
-        self.lower(file, input, Entry::Tests { stats, sites }, None)
+        self.lower(file, input, Entry::Tests { stats, sites }, [])
     }
 
-    fn lower(
+    fn lower<'a>(
         self,
         file: &str,
         (loaded, diagnostics): (module::LoadedProgram, Vec<Diagnostic>),
         entry: Entry<'_>,
-        output: Option<&Path>,
+        outputs: impl IntoIterator<Item = &'a Path>,
     ) -> (CompileOutput, Vec<String>) {
         let failed = |diagnostics| {
             (
@@ -136,10 +147,13 @@ impl CompileOptions {
         if !diagnostics.is_empty() {
             return failed(diagnostics);
         }
-        let destination = output.map(|path| (path, output_matches(path)));
-        if let Some((output, matches)) = &destination
-            && let Some(input) = conflicting_input(&loaded, matches)
-        {
+        let destinations = outputs
+            .into_iter()
+            .map(|path| (path, output_matches(path)))
+            .collect::<Vec<_>>();
+        if let Some((output, input)) = destinations.iter().find_map(|(path, matches)| {
+            conflicting_input(&loaded, matches).map(|input| (path, input))
+        }) {
             return failed(vec![Diagnostic::error(
                 "E300",
                 input,
@@ -155,9 +169,9 @@ impl CompileOptions {
         if !diagnostics.is_empty() {
             return failed(diagnostics);
         }
-        if let Some((output, matches)) = destination
-            && let Some((module, path)) = conflicting_asset(&loaded, &plan, &matches)
-        {
+        if let Some((output, (module, path))) = destinations.iter().find_map(|(path, matches)| {
+            conflicting_asset(&loaded, &plan, matches).map(|input| (path, input))
+        }) {
             return failed(vec![Diagnostic::error(
                 "E300",
                 module,

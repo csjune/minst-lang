@@ -319,6 +319,17 @@ fn main() -> ExitCode {
         }
     };
 
+    // Both project commands publish src/app.ll before invoking the linker.
+    // A standalone invocation stages its module outside the source tree.
+    let compile_native = |output: Option<&Path>| {
+        let module = project.as_ref().map(|p| p.root_dir.join("src/app.ll"));
+        options.compile_for_outputs(
+            &file_path,
+            &source,
+            output.into_iter().chain(module.as_deref()),
+        )
+    };
+
     match cmd {
         "check" | "lint" => {
             let diags = if cmd == "lint" {
@@ -356,7 +367,7 @@ fn main() -> ExitCode {
             let bin_out = out_path.as_deref().expect("build output selected above");
             match build_binary(
                 &file_path,
-                options.compile_for_output(&file_path, &source, Some(Path::new(bin_out))),
+                compile_native(Some(Path::new(bin_out))),
                 Path::new(bin_out),
                 opt_level,
                 target.as_deref(),
@@ -371,7 +382,7 @@ fn main() -> ExitCode {
             let tmp = unique_temp_path("minst_bin");
             if let Err(status) = build_binary(
                 &file_path,
-                options.compile(&file_path, &source),
+                compile_native(None),
                 &tmp,
                 opt_level,
                 target.as_deref(),
