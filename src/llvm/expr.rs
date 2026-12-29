@@ -638,15 +638,8 @@ impl<'a> LlvmCodegen<'a> {
                     vals.push(v);
                 }
                 let elty = ety.llvm_val_ty();
-                let n = vals.len() as i64;
-                let stride = self.emit_sizeof(fb, &elty);
-                let bytes = fb.tmp();
-                fb.emit(format!(
-                    "{} = call i64 @__minst_size_mul(i64 {}, i64 {})",
-                    bytes, stride, n
-                ));
-                let buf = fb.tmp();
-                fb.emit(format!("{} = call ptr @__minst_alloc(i64 {})", buf, bytes));
+                let n = vals.len().to_string();
+                let (buf, _) = self.allocate_list_buffer(fb, &elty, &n);
                 for (i, v) in vals.into_iter().enumerate() {
                     let gep = fb.tmp();
                     fb.emit(format!(
@@ -655,22 +648,7 @@ impl<'a> LlvmCodegen<'a> {
                     ));
                     fb.store_value(&ety, &v, &gep);
                 }
-                let r0 = fb.tmp();
-                let r1 = fb.tmp();
-                let r2 = fb.tmp();
-                fb.emit(format!(
-                    "{} = insertvalue %MinstList zeroinitializer, ptr {}, 0",
-                    r0, buf
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue %MinstList {}, i64 {}, 1",
-                    r1, r0, n
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue %MinstList {}, i64 {}, 2",
-                    r2, r1, n
-                ));
-                (r2, IrType::List(Box::new(ety)))
+                (fb.full_list(&buf, &n), IrType::List(Box::new(ety)))
             }
             Expr::StructLit {
                 base, fields, span, ..

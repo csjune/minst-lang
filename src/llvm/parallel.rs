@@ -38,23 +38,10 @@ impl LlvmCodegen<'_> {
                 return ("0".into(), IrType::Unit);
             }
         };
-        let empty = fb.tmp();
-        let run = fb.label("pmap.run");
-        let join = fb.label("pmap.join");
+        let layout = result.llvm_val_ty();
         let out = fb.alloca("pmap", "%MinstList");
         fb.emit(format!("store %MinstList zeroinitializer, ptr {out}"));
-        fb.emit(format!("{empty} = icmp eq i64 {len}, 0"));
-        fb.emit(format!("br i1 {empty}, label %{join}, label %{run}"));
-
-        fb.start_block(&run);
-        let layout = result.llvm_val_ty();
-        let stride = self.emit_sizeof(fb, &layout);
-        let bytes = fb.tmp();
-        let buffer = fb.tmp();
-        fb.emit(format!(
-            "{bytes} = call i64 @__minst_size_mul(i64 {len}, i64 {stride})"
-        ));
-        fb.emit(format!("{buffer} = call ptr @__minst_alloc(i64 {bytes})"));
+        let output = self.begin_list_output(fb, &layout, &len);
 
         // Aim for eight ranges per participant. lml clamps zero to one.
         self.ensure_decl(
@@ -88,7 +75,7 @@ impl LlvmCodegen<'_> {
                 fb,
                 callback.id(),
                 range,
-                [&data, &buffer],
+                [&data, &output.data],
                 |cg, worker, index, [src, dst]| {
                     let input_layout = elem.llvm_val_ty();
                     let ptr = worker.tmp();
@@ -105,7 +92,7 @@ impl LlvmCodegen<'_> {
                 fb,
                 callback.id(),
                 range,
-                [&buffer],
+                [&output.data],
                 |cg, worker, index, [dst]| {
                     store(
                         cg,
@@ -118,18 +105,7 @@ impl LlvmCodegen<'_> {
             );
         }
 
-        // Every index has one owner now. Publish the length only after join.
-        let a = fb.tmp();
-        let b = fb.tmp();
-        let c = fb.tmp();
-        fb.emit(format!(
-            "{a} = insertvalue %MinstList zeroinitializer, ptr {buffer}, 0"
-        ));
-        fb.emit(format!("{b} = insertvalue %MinstList {a}, i64 {len}, 1"));
-        fb.emit(format!("{c} = insertvalue %MinstList {b}, i64 {len}, 2"));
-        fb.emit(format!("store %MinstList {c}, ptr {out}"));
-        fb.emit(format!("br label %{join}"));
-        fb.start_block(&join);
+        output.finish(fb, &out, &len);
         self.release_read_args(fb, cleanup);
         let value = fb.tmp();
         fb.emit(format!("{value} = load %MinstList, ptr {out}"));

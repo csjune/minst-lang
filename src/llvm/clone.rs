@@ -134,17 +134,7 @@ impl<'a> LlvmCodegen<'a> {
 
                 fb.start_block(&alloc_lbl);
                 let elem_lty = elem_ty.llvm_val_ty();
-                let stride = self.emit_sizeof(&mut fb, &elem_lty);
-                let bytes = fb.tmp();
-                let new_data = fb.tmp();
-                fb.emit(format!(
-                    "{} = call i64 @__minst_size_mul(i64 {}, i64 {})",
-                    bytes, len, stride
-                ));
-                fb.emit(format!(
-                    "{} = call ptr @__minst_alloc(i64 {})",
-                    new_data, bytes
-                ));
+                let (new_data, bytes) = self.allocate_list_buffer(&mut fb, &elem_lty, &len);
 
                 if !self.needs_deep_copy(elem_ty) {
                     fb.emit(format!(
@@ -192,22 +182,8 @@ impl<'a> LlvmCodegen<'a> {
                     fb.start_block(&done_lbl);
                 }
 
-                let r0 = fb.tmp();
-                let r1 = fb.tmp();
-                let r2 = fb.tmp();
-                fb.emit(format!(
-                    "{} = insertvalue %MinstList zeroinitializer, ptr {}, 0",
-                    r0, new_data
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue %MinstList {}, i64 {}, 1",
-                    r1, r0, len
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue %MinstList {}, i64 {}, 2",
-                    r2, r1, len
-                ));
-                fb.emit(format!("ret %MinstList {}", r2));
+                let value = fb.full_list(&new_data, &len);
+                fb.emit(format!("ret %MinstList {value}"));
                 fb.terminated = true;
             }
             IrType::Map(k_ty, v_ty) => {

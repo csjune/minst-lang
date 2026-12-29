@@ -34,7 +34,7 @@ A function can return an owned local inside `some`, `ok` or `err` without copyin
 
 `xs |> try_map((v) => if v > 0 { ok(v) } else { err("not positive") })` infers the same result as an explicit callback with two `return`s. The first `err` still stops the traversal. `none ?? 5` gets its type from the default; `none ?? none` needs an annotation.
 
-Use `words |> try_map(parse<i32>)?` for fail-fast parsing, `values |> filter_map(json.as_i64)` to collect only integers, or `xs |> tap((v) => eprint(len(v)))` to inspect a stage without changing its value.
+`map(xs, f)` preserves length and input order. It can size the output buffer before calling `f`. Use `words |> try_map(parse<i32>)?` for fail-fast parsing, `values |> filter_map(json.as_i64)` to collect only integers, or `xs |> tap((v) => eprint(len(v)))` to inspect a stage without changing its value.
 
 `filter(xs, pred)` copies matches and requires copyable elements. Use `for` or `filter_map` with move-only inputs. Reading a temporary Drop owner's field in a loop, match, optional chain or list callback keeps the parent alive through the read.
 

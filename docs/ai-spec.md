@@ -6,7 +6,7 @@ No lifetimes, no macros, `::`, `;` or `use *`.
 - `.ms`, `//`, `/* */`. Newline ends statements unless `. ?. |> ??` follow.
 - `use std.cli`, `use geo.pt as p` (from entry, scoped). `cli.parse_with(argv,["o"])`.
 - Export `pub const N:u32=0xFF*1_000` (`p.N`), `0b10`, `1.5e-3`. Trusted `std.native`, `extern fn` (`ptr`, `vector<R>`). One ABI/symbol.
-- `test "x"{assert true}` (or `-> Result<(),str>`). `test "p"(x:u8,b:bool)` fails fast. `--seed --cases --replay`. `--stats` allocs/copies.
+- `test "x"{assert true}` (or `-> Result<(),str>`). `test "p"(x:u8)` fails fast. `--seed --cases --replay`. `--stats` allocs/copies.
 
 ## Types
 - `let` immutable, `var` mutable. Unit `()`. Literals adapt widths. Cast `as`.
@@ -40,7 +40,7 @@ No lifetimes, no macros, `::`, `;` or `use *`.
 - `opt ?? (x |> f)` lazy, `none ?? 5` infers `i32`. `let some(x)=opt else { return }` must exit.
 - `some(v)`/`none`, `ok(v)`/`err(e)`. `?` needs optional return or matching Result error. W206 on discarded Result calls, `let _=...` to ignore.
 - `x |> f`=`f(x)`, `x |> f(a)`=`f(x,a)`, `x |> f(a,_)`=`f(a,x)`. `mut _`, `take _`, `?`.
-- Callbacks `(x)=>expr` or `(a:T,x)=>{ ... }`. Call only. `?` exits callback. `map try_map filter_map tap filter fold any all`.
+- Call-only callbacks `(x)=>expr`, `(a:T,x)=>{...}`. `?` exits callback. `map` keeps length. `try_map filter_map tap filter fold any all`.
 - `filter_map(some(_?))`, `map(_.name)`, `x?.n`, `x?.f<T>()`. `list.zip(xs,ys)?` pairs equal lengths.
 - `f<t>(x)`, `(p.f<a,b>)(x)`, `Map<str,u8>.new()`, `parse<i32>(s)` int/finite float/bool.
 - `get(xs,i)`, `get(m,k)`, `is_empty(x)`, `contains(x,v)`, `size_of<T>()`, `clone(x)`.

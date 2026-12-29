@@ -16,7 +16,70 @@ pub(super) fn collection_type(ty: &IrType) -> Option<Collection<&IrType>> {
     }
 }
 
+/// A fixed-size transform skips the entire loop on empty input. Only publish
+/// its descriptor after every element has been initialized.
+pub(super) struct ListOutput {
+    pub(super) data: String,
+    join: String,
+}
+
+impl ListOutput {
+    pub(super) fn finish(self, fb: &mut FnBuilder, slot: &str, len: &str) {
+        let value = fb.full_list(&self.data, len);
+        fb.emit(format!("store %MinstList {value}, ptr {slot}"));
+        fb.emit(format!("br label %{}", self.join));
+        fb.start_block(&self.join);
+    }
+}
+
+impl FnBuilder {
+    pub(super) fn full_list(&mut self, data: &str, len: &str) -> String {
+        let a = self.tmp();
+        let b = self.tmp();
+        let c = self.tmp();
+        self.emit(format!(
+            "{a} = insertvalue %MinstList zeroinitializer, ptr {data}, 0"
+        ));
+        self.emit(format!("{b} = insertvalue %MinstList {a}, i64 {len}, 1"));
+        self.emit(format!("{c} = insertvalue %MinstList {b}, i64 {len}, 2"));
+        c
+    }
+}
+
 impl<'a> LlvmCodegen<'a> {
+    /// Allocate nonempty list storage and return its pointer and byte count.
+    pub(super) fn allocate_list_buffer(
+        &self,
+        fb: &mut FnBuilder,
+        layout: &str,
+        len: &str,
+    ) -> (String, String) {
+        let stride = self.emit_sizeof(fb, layout);
+        let bytes = fb.tmp();
+        let data = fb.tmp();
+        fb.emit(format!(
+            "{bytes} = call i64 @__minst_size_mul(i64 {len}, i64 {stride})"
+        ));
+        fb.emit(format!("{data} = call ptr @__minst_alloc(i64 {bytes})"));
+        (data, bytes)
+    }
+
+    pub(super) fn begin_list_output(
+        &self,
+        fb: &mut FnBuilder,
+        layout: &str,
+        len: &str,
+    ) -> ListOutput {
+        let empty = fb.tmp();
+        let run = fb.label("list.fill");
+        let join = fb.label("list.join");
+        fb.emit(format!("{empty} = icmp eq i64 {len}, 0"));
+        fb.emit(format!("br i1 {empty}, label %{join}, label %{run}"));
+        fb.start_block(&run);
+        let (data, _) = self.allocate_list_buffer(fb, layout, len);
+        ListOutput { data, join }
+    }
+
     pub(super) fn emit_collection_query(
         &mut self,
         fb: &mut FnBuilder,
@@ -1372,6 +1435,22 @@ impl<'a> LlvmCodegen<'a> {
             "store %MinstList zeroinitializer, ptr {}",
             out_slot
         ));
+        // A fresh primitive list can be reused only when its representation
+        // stays unchanged. Other maps produce exactly one output per input.
+        // Keep incremental growth for filtering and short-circuiting results.
+        let reuse = op == "map"
+            && !fb.is_place(list_expr)
+            && self.projection(list_expr).is_none()
+            && elem_ty.is_copy()
+            && out_elem_exp.as_ref() == Some(elem_ty.as_ref());
+        let output = if op == "map"
+            && !reuse
+            && let Some(ty) = &out_elem_exp
+        {
+            Some(self.begin_list_output(fb, &ty.llvm_val_ty(), &len))
+        } else {
+            None
+        };
         let idx_slot = fb.alloca("map_idx", "i64");
         fb.emit(format!("store i64 0, ptr {}", idx_slot));
 
@@ -1462,15 +1541,16 @@ impl<'a> LlvmCodegen<'a> {
             fb.emit(format!("{payload} = extractvalue {lty} {raw}, 1"));
             (payload, ty)
         };
-        // A fresh primitive list cannot be observed through an alias. Non-Copy
-        // elements and changes of representation always use a new buffer.
-        let reuse = op == "map"
-            && !fb.is_place(list_expr)
-            && self.projection(list_expr).is_none()
-            && elem_ty.is_copy()
-            && *elem_ty == out_elem_ty;
         if reuse {
             fb.emit(format!("store {in_lty} {mapped_val}, ptr {gep}"));
+        } else if let Some(out) = &output {
+            let dst = fb.tmp();
+            fb.emit(format!(
+                "{dst} = getelementptr inbounds {}, ptr {}, i64 {idx}",
+                out_elem_ty.llvm_val_ty(),
+                out.data
+            ));
+            fb.store_value(&out_elem_ty, &mapped_val, &dst);
         } else {
             self.emit_list_push(fb, &out_slot, &out_elem_ty, &mapped_val);
         }
@@ -1484,6 +1564,9 @@ impl<'a> LlvmCodegen<'a> {
         fb.start_block(&end_lbl);
         if reuse {
             return (list_val, IrType::List(elem_ty));
+        }
+        if let Some(out) = output {
+            out.finish(fb, &out_slot, &len);
         }
         let out_val = fb.tmp();
         fb.emit(format!("{out_val} = load %MinstList, ptr {out_slot}"));

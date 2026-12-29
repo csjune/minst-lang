@@ -3156,7 +3156,11 @@ fn test_stats_count_the_entire_worker_pool_and_enforce_inclusive_limits() {
 use std.str
 use std.thread as t
 extern fn lml_exit(status: i32)
-test "measure empty" { assert str.repeat("two", 0) == "" }
+test "measure empty" {
+    assert str.repeat("two", 0) == ""
+    let xs: [i32] = []
+    assert is_empty(map(xs, (n) => n as i64))
+}
 test "measure repeat" {
     eprint("test output")
     assert len(str.repeat("ab", 5)) == 10
@@ -3178,6 +3182,12 @@ test "measure clone" {
     let x = clone(s)
     assert len(x) == 4
 }
+test "measure map" {
+    let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    let ys = map(xs, (n) => n as i64)
+    assert len(ys) == 17
+    assert ys[16] == 17
+}
 test "early" { lml_exit(0) }
 test "assertion" { assert false }
 test "returned error" -> Result<(), str> { return err("bad") }
@@ -3197,10 +3207,10 @@ test "returned error" -> Result<(), str> { return err("bad") }
                 ..Default::default()
             };
             let report = run_tests_configured(&file, None, level, options);
-            assert_eq!((report.passed, report.failed), (6, 3), "{report:?}");
+            assert_eq!((report.passed, report.failed), (7, 3), "{report:?}");
             let tests = &report.results;
             assert_eq!(tests[1].stderr, "test output\n");
-            let totals = tests[..6]
+            let totals = tests[..7]
                 .iter()
                 .map(|r| r.stats.unwrap())
                 .collect::<Vec<_>>();
@@ -3216,12 +3226,13 @@ test "returned error" -> Result<(), str> { return err("bad") }
             assert_eq!(totals[3], stats(68, 67 * (24 + 7), 201, 402));
             assert!(totals[4].allocations > 1 && totals[4].copies == 0);
             assert_eq!(totals[5], stats(2, 10, 3, 8));
+            assert_eq!(totals[6], stats(2, 17 * (4 + 8), 0, 0));
             assert_eq!(baseline.get_or_insert_with(|| totals.clone()), &totals);
-            assert!(tests[6].stderr.contains("missing test statistics"));
-            assert!(tests[7].stderr.contains("assertion failed"));
-            assert_eq!(tests[8].stderr, "bad\n");
-            assert_eq!(tests[7].stats, Some(TestStats::default()));
+            assert!(tests[7].stderr.contains("missing test statistics"));
+            assert!(tests[8].stderr.contains("assertion failed"));
+            assert_eq!(tests[9].stderr, "bad\n");
             assert_eq!(tests[8].stats, Some(TestStats::default()));
+            assert_eq!(tests[9].stats, Some(TestStats::default()));
         }
     }
     let cli = |flags: &[&str]| {
@@ -7489,6 +7500,41 @@ fn main() {
     assert!(!body("fused").contains("@__minst_realloc"));
     assert!(body("parsed").contains("@__minst_byte_view("));
     assert!(!body("owned").contains("@__minst_byte_view("));
+}
+
+#[test]
+fn exact_map_output_owns_each_result_across_callback_returns_and_growth() {
+    assert_ownership_modes(
+        "map_owners.ms",
+        r#"
+extern fn __minst_live_alloc_count() -> i64
+type Token : Drop {
+    text: str
+    fn drop(mut self) { print(self.text) }
+}
+fn labels(xs: [i32?]) -> [Token?] {
+    return map(xs, (x) => some(Token { text: "v{x?}" }))
+}
+fn exercise() {
+    let empty: [i32?] = []
+    assert is_empty(labels(empty))
+    let xs = [some(1), none, some(3)]
+    var ys = labels(xs)
+    assert len(ys) == 3
+    assert xs[2] == some(3)
+    ys.push(some(Token { text: "v{4}" }))
+    ys.clear()
+    let narrow: [i16?] = map([1, 2, 3, 4, 5], (i) => some(i as i16))
+    assert narrow[4] == some(5)
+}
+fn main() {
+    let before = __minst_live_alloc_count()
+    exercise()
+    assert before == __minst_live_alloc_count()
+}
+"#,
+        "v1\nv3\nv4\n",
+    );
 }
 
 #[test]
