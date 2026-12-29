@@ -2005,6 +2005,11 @@ fn path_to_uri(path: &str) -> String {
         .canonicalize()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| path.to_string());
+    // In an absolute Unix path a backslash belongs to the filename. Preserve
+    // it when returning the URI of an imported document read from disk.
+    if cfg!(unix) && abs.starts_with('/') {
+        return format!("file://{}", percent_encode_uri_path(&abs));
+    }
     if let Some(unc) = abs.strip_prefix(r"\\?\UNC\") {
         return format!(
             "file://{}",
@@ -2226,6 +2231,15 @@ mod edit_tests;
 #[cfg(test)]
 mod unicode_position_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_unix_paths_roundtrip_literal_backslashes() {
+        let path = r"/project/lib\nested #é/item.ms";
+        let uri = "file:///project/lib%5Cnested%20%23%C3%A9/item.ms";
+        assert_eq!(path_to_uri(path), uri);
+        assert_eq!(uri_to_path(uri), path);
+    }
 
     #[test]
     fn utf16_ranges_and_rename_roundtrip_for_literal_and_escaped_astral_scalars() {
