@@ -1273,6 +1273,35 @@ fn main() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn local_package_paths_preserve_unix_names_in_project_and_extension_manifests() {
+    let root = std::env::temp_dir().join(format!("minst-path-{}", std::process::id()));
+    let project = root.join("demo");
+    let std = root.join("std\\library\t\"quoted\"");
+    fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(find_lml_std().unwrap(), &std).unwrap();
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_minst"))
+            .current_dir(cwd)
+            .env("LML_BIN", find_lml().unwrap())
+            .env("LML_STD_DIR", &std)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&root, &["init", "demo"]);
+    fs::write(
+        project.join("src/main.ms"),
+        include_str!("../examples/extensions.ms"),
+    )
+    .unwrap();
+    assert_eq!(run(&project, &["run"]).trim(), "extensions ok");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn relative_lml_paths_survive_standalone_builds_and_project_creation() {
     let root = std::env::temp_dir().join(format!("minst-relative-{}", std::process::id()));

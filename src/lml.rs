@@ -739,6 +739,18 @@ fn packages(ir: &str) -> Vec<&'static str> {
     names
 }
 
+// Both lml.json and the staged extension manifests contain this JSON string
+// fragment. A backslash is a valid filename character on Unix.
+fn local_package_prefix(dir: &Path) -> String {
+    let path = dir.to_string_lossy();
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    let mut prefix = String::from("path:");
+    crate::diagnostic::push_json_string_content(&mut prefix, &path);
+    prefix.push('/');
+    prefix
+}
+
 // A local lml-std uses path: specs. lml rejects the same package when a
 // downstream extension also requests it from GitHub. Stage only the requested
 // extension packages under build/ with matching paths; never edit a checkout.
@@ -754,11 +766,7 @@ fn stage_extensions(dir: &Path, std: Option<&Path>, extras: &[&str]) -> Result<(
                 src.display()
             )
         })?;
-        let prefix = std
-            .to_string_lossy()
-            .replace('\\', "/")
-            .replace('"', "\\\"");
-        spec = spec.replace("github:lml-pkg/lml-std@main#", &format!("path:{prefix}/"));
+        spec = spec.replace("github:lml-pkg/lml-std@main#", &local_package_prefix(std));
         for entry in fs::read_dir(&src).map_err(|e| e.to_string())? {
             let file = entry.map_err(|e| e.to_string())?;
             if file.path().extension().is_some_and(|ext| ext == "ll") {
@@ -798,13 +806,7 @@ fn render_manifest(
             ("lml-ext", lml_std.map(|_| Path::new("build/minst-ext")))
         };
         let path = match root {
-            Some(dir) => format!(
-                "path:{}/{}",
-                dir.to_string_lossy()
-                    .replace('\\', "/")
-                    .replace('"', "\\\""),
-                pkg
-            ),
+            Some(dir) => format!("{}{pkg}", local_package_prefix(dir)),
             None => format!("github:lml-pkg/{repo}@main#{pkg}"),
         };
         deps.push(format!("    \"{name}\": \"{path}\""));

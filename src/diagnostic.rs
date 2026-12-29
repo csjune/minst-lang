@@ -287,6 +287,12 @@ pub fn suggest_closest<'a>(
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
+    push_json_string_content(&mut out, s);
+    out.push('"');
+    out
+}
+
+pub(crate) fn push_json_string_content(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -300,8 +306,6 @@ pub fn json_escape(s: &str) -> String {
             c => out.push(c),
         }
     }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]
