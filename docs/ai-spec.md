@@ -4,8 +4,8 @@ No lifetimes, no macros, `::`, `;` or `use *`.
 
 ## Modules
 - `.ms`, `//`, `/* */`. Newline ends statements unless `. ?. |> ??` follow.
-- `use std.cli`, `use geo.point as pt` (entry-relative, scoped). `cli.parse_with(argv,["o"])`.
-- `pub` exports. `pub const N:u32=0xFF*1_000` (`pt.N`), `0b10`, `1.5e-3`. Trusted `std.native`, `extern fn` (`ptr`, `vector<R>`).
+- `use std.cli`, `use geo.pt as p` (from entry, scoped). `cli.parse_with(argv,["o"])`.
+- Export `pub const N:u32=0xFF*1_000` (`p.N`), `0b10`, `1.5e-3`. Trusted `std.native`, `extern fn` (`ptr`, `vector<R>`). One ABI/symbol.
 - `test "x"{assert true}` (or `-> Result<(),str>`). `test "p"(x:u8,b:bool)` fails fast. `--seed --cases --replay`. `--stats` allocs/copies.
 
 ## Types

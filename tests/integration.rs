@@ -13093,6 +13093,8 @@ entry:
     }
     for (symbol, program) in [
         ("lml_exit", "extern fn lml_exit()\nfn main() { lml_exit() }"),
+        ("lml_exit", "extern fn lml_exit()\nfn main() {}"),
+        ("take_text", "extern fn take_text(x: str)\nfn main() {}"),
         (
             "minst_fn_x",
             "extern fn minst_fn_x()\nfn x() {}\nfn main() { minst_fn_x() }",
@@ -14746,6 +14748,49 @@ fn main(){
             .iter()
             .any(|error| error.code == "E304" && error.message.contains("lml_strnlen"))
     );
+}
+
+#[test]
+fn external_abi_checks_include_unused_declarations_without_linking_them() {
+    let name = "declarations.ms";
+    for (first, second, call) in [
+        ("read(p: ptr)", "read_bad(p: usize)", "read(0)"),
+        ("read(p: str)", "take_text(take p: str)", r#"read("x")"#),
+        ("read() -> i32", "wide() -> i64", "read()"),
+    ] {
+        for body in ["", call] {
+            let source = format!(
+                r#"extern fn {first} = "foreign"
+extern fn {second} = "foreign"
+fn main() {{ {body} }}"#
+            );
+            let out = compile_to_llvm_ir(name, &source);
+            assert!(out.llvm_ir.is_none(), "{source}");
+            assert!(
+                out.diagnostics.iter().any(|d| d.code == "E304"
+                    && d.message.contains("foreign")
+                    && d.file == name
+                    && d.span.line == 2),
+                "{source}: {:?}",
+                out.diagnostics
+            );
+        }
+    }
+    let source = r#"
+type Handle : Drop { n: i32
+    fn drop(mut self) {}
+}
+extern fn first(p: ptr) = "foreign"
+extern fn second(p: ptr) = "foreign"
+extern fn unused(h: Handle)
+fn main() { print(42) }
+"#;
+    let (stdout, ir) = compile_and_run(name, source);
+    assert_eq!(stdout, "42\n");
+    for ir in [ir, instrumented(name, source)] {
+        assert!(!ir.contains("@foreign("));
+        assert!(!ir.contains("@unused("));
+    }
 }
 
 #[test]

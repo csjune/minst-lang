@@ -222,13 +222,19 @@ impl<'a> LlvmCodegen<'a> {
 
     // Direct users of the public AST API need the same checked plan as the
     // CLI and test runner. Never guess a layout from a literal during lowering.
-    fn ensure_checked(&mut self, loaded: &LoadedProgram) -> Result<(), Vec<Diagnostic>> {
+    fn prepare_module(&mut self, loaded: &LoadedProgram) -> Result<(), Vec<Diagnostic>> {
         if self.plan.is_empty() {
             let (_, diagnostics, plan) = crate::checker::analyze(loaded, false);
             if !diagnostics.is_empty() {
                 return Err(diagnostics);
             }
             self.plan = plan;
+        }
+        self.build_loaded_layouts(loaded);
+        self.add_std_adapters(loaded);
+        self.register_external_declarations(loaded);
+        if !self.diagnostics.is_empty() {
+            return Err(std::mem::take(&mut self.diagnostics));
         }
         Ok(())
     }
@@ -242,9 +248,7 @@ impl<'a> LlvmCodegen<'a> {
         mut self,
         loaded: &LoadedProgram,
     ) -> Result<String, Vec<Diagnostic>> {
-        self.ensure_checked(loaded)?;
-        self.build_loaded_layouts(loaded);
-        self.add_std_adapters(loaded);
+        self.prepare_module(loaded)?;
 
         self.emit_items(loaded, false);
         self.finish_module_ir(loaded)
@@ -264,9 +268,7 @@ impl<'a> LlvmCodegen<'a> {
         mut self,
         loaded: &LoadedProgram,
     ) -> Result<(String, Vec<String>), Vec<Diagnostic>> {
-        self.ensure_checked(loaded)?;
-        self.build_loaded_layouts(loaded);
-        self.add_std_adapters(loaded);
+        self.prepare_module(loaded)?;
         let tests = self.emit_items(loaded, true);
         self.emit_test_main_dispatcher(&tests);
         let ir = self.finish_module_ir(loaded)?;
@@ -409,7 +411,7 @@ impl<'a> LlvmCodegen<'a> {
             out.push('\n');
         }
         out.push('\n');
-        for d in self.declarations.values().filter(|d| !d.embedded) {
+        for d in self.declarations.values().filter(|d| d.needs_emission()) {
             out.push_str(&d.line);
             out.push('\n');
         }

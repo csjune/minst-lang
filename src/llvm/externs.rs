@@ -4,6 +4,7 @@ use super::LlvmCodegen;
 use super::types::*;
 use crate::ast::*;
 use crate::diagnostic::{Diagnostic, Span};
+use crate::module::LoadedProgram;
 use std::collections::HashMap;
 
 pub(super) enum ExternalInputs<'a> {
@@ -11,10 +12,25 @@ pub(super) enum ExternalInputs<'a> {
     Callback(Vec<(String, IrType)>),
 }
 
+// A source declaration constrains the ABI even if it never needs an IR
+// declaration. A declaration in bundled IR takes precedence over both.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DeclarationUse {
+    Unused,
+    Required,
+    Embedded,
+}
+
 pub(super) struct Declaration {
     pub(super) line: String,
-    pub(super) embedded: bool,
+    usage: DeclarationUse,
     source: Option<(String, Span, Vec<ParamMode>)>,
+}
+
+impl Declaration {
+    pub(super) fn needs_emission(&self) -> bool {
+        self.usage == DeclarationUse::Required
+    }
 }
 
 struct ExternalSignature<'a> {
@@ -26,8 +42,25 @@ struct ExternalSignature<'a> {
 }
 
 impl LlvmCodegen<'_> {
+    pub(super) fn register_external_declarations(&mut self, loaded: &LoadedProgram) {
+        // Visit imports before the entry module so a local conflict points to
+        // the local declaration, regardless of the order of call sites.
+        for module in loaded.modules.iter().skip(1).chain(loaded.modules.first()) {
+            if module.id == "std.native" {
+                continue;
+            }
+            for item in &module.program.items {
+                if let Item::ExternFn(ef) = item
+                    && !matches!(ef.target, ExternalTarget::Indirect)
+                {
+                    self.external_signature(&module.id, ef, DeclarationUse::Unused);
+                }
+            }
+        }
+    }
+
     pub(super) fn ensure_decl(&mut self, symbol: &str, line: &str) {
-        self.register_declaration(symbol, line, None, false);
+        self.register_declaration(symbol, line, None, DeclarationUse::Required);
     }
 
     // Only read the single-line declarations of our bundled IR fragments.
@@ -37,7 +70,7 @@ impl LlvmCodegen<'_> {
             if let Some((_, signature)) = line.split_once('@')
                 && let Some((name, _)) = signature.split_once('(')
             {
-                self.register_declaration(name, line, None, true);
+                self.register_declaration(name, line, None, DeclarationUse::Embedded);
             }
         }
     }
@@ -47,7 +80,7 @@ impl LlvmCodegen<'_> {
         name: &str,
         line: &str,
         source: Option<(&str, &ExternFnDecl)>,
-        embedded: bool,
+        usage: DeclarationUse,
     ) {
         let source = source.map(|(module, ef)| {
             (
@@ -71,7 +104,7 @@ impl LlvmCodegen<'_> {
                 if prev.source.is_none() {
                     prev.source = source;
                 }
-                prev.embedded |= embedded;
+                prev.usage = prev.usage.max(usage);
                 return;
             }
             source.as_ref().or(prev.source.as_ref())
@@ -80,7 +113,7 @@ impl LlvmCodegen<'_> {
                 name.into(),
                 Declaration {
                     line: line.into(),
-                    embedded,
+                    usage,
                     source,
                 },
             );
@@ -175,6 +208,7 @@ impl LlvmCodegen<'_> {
         &mut self,
         module: &str,
         ef: &'a ExternFnDecl,
+        usage: DeclarationUse,
     ) -> ExternalSignature<'a> {
         let empty = HashMap::new();
         let param_tys: Vec<_> = ef
@@ -188,7 +222,9 @@ impl LlvmCodegen<'_> {
             .map(|t| self.resolve_type_in_mod(module, t, &empty))
             .unwrap_or(IrType::Unit);
 
-        self.check_external_layout(&param_tys, &ret_ty, ef.span);
+        if usage == DeclarationUse::Required {
+            self.check_external_layout(&param_tys, &ret_ty, ef.span);
+        }
         let layouts: Vec<_> = ef
             .params
             .iter()
@@ -218,7 +254,7 @@ impl LlvmCodegen<'_> {
                 "declare {result_layout} @{name}({}) nounwind",
                 layouts.join(", ")
             );
-            self.register_declaration(name, &decl_line, Some((module, ef)), false);
+            self.register_declaration(name, &decl_line, Some((module, ef)), usage);
         }
 
         ExternalSignature {
@@ -235,7 +271,7 @@ impl LlvmCodegen<'_> {
     pub(super) fn callback_address(&mut self, module: &str, name: &str) -> String {
         let key = (module.to_owned(), name.to_owned());
         if let Some(ef) = self.mod_extern_decls.get(&key).cloned() {
-            let signature = self.external_signature(module, &ef);
+            let signature = self.external_signature(module, &ef, DeclarationUse::Required);
             return format!("@{}", signature.symbol.expect("checked direct symbol"));
         }
         let function = mangle_fn_name(module, name);
@@ -336,7 +372,7 @@ impl LlvmCodegen<'_> {
             layouts,
             result_layout,
             symbol,
-        } = self.external_signature(module, ef);
+        } = self.external_signature(module, ef, DeclarationUse::Required);
         let mut cleanup = Vec::new();
         let mut values = Vec::with_capacity(param_tys.len());
         match inputs {
