@@ -1,0 +1,53 @@
+name: macOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Select Homebrew LLVM and the Apple SDK
+        run: |
+          set -euo pipefail
+          brew install llvm
+          bin="$(brew --prefix llvm)/bin"
+          "$bin/clang" --version
+          test "$("$bin/llvm-config" --version | cut -d. -f1)" -ge 23
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "LLVM_BIN=$bin" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - name: Bootstrap lml with its lockfile, then fetch the runtime sources
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lml-pkg"
+          cd "$RUNNER_TEMP/lml-pkg"
+          git clone --depth 1 https://github.com/lml-pkg/lml.git lml
+          # A sibling lml-std checkout takes precedence over the bootstrap lockfile.
+          (cd lml && sh ./bootstrap.sh)
+          git clone --depth 1 https://github.com/lml-pkg/lml-std.git lml-std
+          git clone --depth 1 https://github.com/lml-pkg/lml-ext.git lml-ext
+          for name in lml lml-std lml-ext; do
+            git -C "$name" log -1 --format="$name %H"
+          done
+          echo "LML_BIN=$PWD/lml/build/lml" >> "$GITHUB_ENV"
+          echo "LML_STD_DIR=$PWD/lml-std" >> "$GITHUB_ENV"
+          echo "LML_EXT_DIR=$PWD/lml-ext" >> "$GITHUB_ENV"
+
+      - name: Test the compiler and native macOS binaries
+        run: cargo test --locked
+
+      - name: Verify formatting and embedded example tests
+        run: |
+          cargo run --locked -- fmt examples/ std/ --check
+          cargo run --locked -- test examples/ --format json
