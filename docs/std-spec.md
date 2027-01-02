@@ -56,7 +56,7 @@ External calls borrow buffers only for the call unless a snapshot is explicitly 
 - `contains(x, value) -> bool` (no import): substring of `str`, equal element of `[T]`, or key of `Map<K, V>`. `x |> contains(value)` is equivalent. Use `str.index_of` or `list.index_of` when you need the position.
 - **List methods**: `.push(value)`, `.pop() -> T?` (moves the last element or returns `none`), `.clear()`. List/map `clear` drops contents and releases storage; the mutable collection remains usable.
 - `get(xs, i: usize) -> T?` and `get(map, key) -> V?` return independent values or `none`.
-- **Map methods**: `Map<K, V>.new()`, `.insert(k, v)`, `.remove(k) -> bool`, `.keys() -> [K]`, `.values() -> [V]`, `.clear()`. Overwriting a key keeps its position. Removing and reinserting it puts it last, even across compaction.
+- **Map methods**: `Map<K, V>.new()`, `.insert(k, v)`, `.remove(k) -> bool`, `.keys() -> [K]`, `.values() -> [V]`, `.clear()`. Overwriting a key keeps its position. Removing and reinserting it puts it last, even across compaction. Floating-point keys (`f32`/`f64`) canonicalize `-0.0` to `+0.0` and match all `NaN` values as one key (regular `==` keeps IEEE `NaN != NaN`).
 
 ### `use std.native as mem`
 
@@ -88,14 +88,14 @@ Trusted raw operations use `usize` byte addresses. The caller owns bounds, align
 - `str.replace(s, from, to)` | `str.repeat(s, count)` (one buffer for nonempty output, size overflow exits 71) | `str.to_ascii_upper(s)` | `str.to_ascii_lower(s)`
 - Split and replace use non-overlapping matches from left to right. An empty `from` leaves `s` unchanged. Replacement writes directly to a byte buffer.
 - `str.utf8_byte_sequence_length(b: u8) -> usize?` | `str.is_valid_utf8(bs: [u8]) -> bool`
-- `str.is_c_string(s) -> bool` (no embedded NUL, length fits i32) | `str.char_count(s) -> usize` | `str.chars(s) -> [char]` | `str.from_chars(cs: [char]) -> str`
+- `str.is_c_string(s) -> bool` (no embedded NUL, length fits i32) | `str.char_count(s) -> usize` | `str.chars(s) -> [char]` | `str.push_utf8(mut bytes: [u8], cp: u32)` | `str.from_chars(cs: [char]) -> str`
 
 ### `use std.list`
 - `list.zip<A, B>(left: [A], right: [B]) -> Result<[list.Pair<A, B>], str>` pairs independent copies in order (`.first`, `.second`). Returns `err("zip length mismatch")` before copying unequal lengths. Two empty inputs succeed. Use `for i, x in xs` when an index suffices.
 - `list.first<T>(xs) -> T?` | `list.last<T>(xs) -> T?`
 - `list.slice<T>(xs, start, end)` | `list.reverse<T>(xs)` | `list.concat<T>(a, b)`
 - `list.index_of<T: Eq>(xs, target) -> usize?`
-- `list.sort<T: Ord>(xs)` | `list.min<T: Ord>(xs) -> T?` | `list.max<T: Ord>(xs) -> T?`. Sorting preserves the input. Min and max copy only the selected value.
+- `list.sort<T: Ord>(xs)` | `list.min<T: Ord>(xs) -> T?` | `list.max<T: Ord>(xs) -> T?`. Sorting uses deterministic O(n log n) worst-case heapsort and preserves the input. Min and max copy only the selected value.
 
 ### `use std.fs` (Zero-CRT `lml/fs`)
 - Paths, environment keys, endpoints, HTTP URLs, methods and headers require `str.is_c_string`. Invalid inputs yield `err` for fallible calls, `none` for `env.get`, `false` for predicates or an empty path. File and HTTP bodies may contain NUL.
@@ -104,14 +104,14 @@ Trusted raw operations use `usize` byte addresses. The caller owns bounds, align
 - `fs.read_bytes(p) -> Result<[u8], str>` | `fs.write_bytes(p, data: [u8]) -> Result<(), str>`
 - `fs.list_dir(p) -> Result<[str], str>` | `fs.config_dir() -> Result<str, str>`
 - `fs.create_dir_all(p)` | `fs.remove(p)` | `fs.rename(src, dst)` (`-> Result<(), str>`)
-- Streaming `pub type File : Drop { pub fd: i64 }` (auto-closes on drop):
+- Streaming `pub type File : Drop` (private descriptor, auto-closes on drop):
   - `File.open_read(p)` | `File.open_write(p)` | `File.open_append(p)` (`-> Result<File, str>`)
   - `.read(max_bytes: usize) -> Result<[u8], str>` | `.read_text(max_bytes) -> Result<str, str>`. A zero limit or EOF gives empty data. If the buffer cannot be allocated, both return `err` without advancing the cursor.
   - `.write(data: [u8]) -> Result<usize, str>` | `.write_text(s: str) -> Result<usize, str>`. Empty writes to an open writable file return `ok(0)` and preserve its position.
   - `.seek(offset: i64, whence: i32) -> Result<i64, str>` (`0`=SET, `1`=CUR, `2`=END) | `.close(mut self)`
 
 ### `use std.path` (Zero-CRT `lml/fs`)
-- `path.join(base, rel)` | `path.dirname(p)` | `path.basename(p)` | `path.stem(p)` | `path.is_absolute(p) -> bool`. Basename and stem take the full last component after trimming trailing separators.
+- `path.join(base, rel)` | `path.dirname(p)` | `path.basename(p)` | `path.stem(p)` | `path.is_absolute(p) -> bool`. Basename and stem take the full last component after trimming trailing separators; `path.stem` preserves dotfiles without a further extension (e.g. `.bashrc` -> `.bashrc`, `.a.b` -> `.a`), `.`, and `..`.
 
 ### `use std.env` (Zero-CRT `lml/core` + `lml/fs` + `lml/cli`)
 - `env.args() -> [str]` | `env.get(name) -> str?` | `env.cwd() -> Result<str, str>` | `env.exe_path() -> Result<str, str>` | `env.exit(code: i32)`
@@ -121,7 +121,7 @@ Trusted raw operations use `usize` byte addresses. The caller owns bounds, align
 - In a `T: Integer` function, `math.checked_add(x, 1)` accepts the literal since it fits every integer type. In `math.checked_add(1, (none ?? n) + 1)` a typed `n` fixes the width throughout. Use explicit casts for width-dependent constants.
 - `math.checked_add<T: Integer>(a: T, b: T) -> T?` | `math.checked_mul<T: Integer>(a: T, b: T) -> T?` return `none` on overflow. For example `math.checked_add<u8>(255, 1) == none`.
 - Constants: `math.PI: f64` | `math.E: f64`
-- Rounding/basic (`f64`): `math.sqrt`, `math.abs`, `math.floor`, `math.ceil`, `math.trunc`, `math.round`, `math.abs_i64(i64) -> i64`
+- Rounding/basic (`f64`): `math.sqrt`, `math.abs`, `math.floor`, `math.ceil`, `math.trunc`, `math.round`, `math.abs_i64(i64) -> i64` (wraps at `i64::MIN`)
 - Trig/exp (`f64`): `math.sin`, `math.cos`, `math.tan`, `math.asin`, `math.acos`, `math.atan`, `math.exp`, `math.log`, `math.log2`
 - Two-arg (`f64`): `math.atan2(y, x)`, `math.pow(base, exp)`, `math.hypot(x, y)`, `math.fmod(x, y)`
 - Native `f32` (`<=1 ULP` kernels): `sqrt_f32`, `abs_f32`, `floor_f32`, `ceil_f32`, `sin_f32`, `cos_f32`, `tan_f32`, `asin_f32`, `acos_f32`, `atan_f32`, `atan2_f32`, `exp_f32`, `exp2_f32`, `log_f32`, `log2_f32`, `pow_f32`, `cbrt_f32`, `hypot_f32`, `tanh_f32`, `fmod_f32`
@@ -135,7 +135,7 @@ Trusted raw operations use `usize` byte addresses. The caller owns bounds, align
 
 ### `use std.time` (Zero-CRT `lml/thread`)
 - `time.monotonic_ns() -> i64` | `time.monotonic_ms() -> i64` | `time.monotonic_sec() -> f64`
-- `time.elapsed_ms(start_ns: i64) -> f64` | `time.sleep_ns(ns: i64)` | `time.sleep_ms(ms: i64)`
+- `time.elapsed_ms(start_ns: i64) -> f64` | `time.sleep_ns(ns: i64)` | `time.sleep_ms(ms: i64)` (clamps overflow to `i64::MAX` ns)
 
 ### `use std.rand` (Zero-CRT `lml/core` PCG32 + MurmurHash64A)
 - Value-semantics `rand.Rng`: `Rng.new()`, `Rng.seeded(seed: u64)`, `Rng.seeded_stream(seed, stream)`
@@ -158,7 +158,7 @@ Trusted raw operations use `usize` byte addresses. The caller owns bounds, align
 
 ### `use std.compress` (Zero-CRT `lml/compress`)
 - Text checksum and compression functions read the same UTF-8 bytes as `str.to_bytes(s)` without allocating an input list.
-- Decompression accepts up to 256 MiB of output per call, including concatenated gzip members. Larger outputs yield `err`.
+- Decompression (`inflate`, `zlib_decompress`, `gzip_decompress`) accepts up to 256 MiB of output per call, including concatenated gzip members. Larger outputs yield `err`.
 - Checksums: `compress.crc32(data: [u8]) -> u32` | `compress.crc32_str(s) -> u32` | `compress.adler32(data: [u8]) -> u32` | `compress.adler32_str(s) -> u32`
 - Raw RFC 1951 DEFLATE: `compress.deflate(data: [u8]) -> Result<[u8], str>` | `compress.inflate(data: [u8]) -> Result<[u8], str>`
 - RFC 1950 zlib: `compress.zlib_compress(data)` | `compress.zlib_decompress(data)` | `compress.zlib_compress_text(s)` | `compress.zlib_decompress_text(data) -> Result<str, str>`
@@ -172,7 +172,7 @@ Trusted raw operations use `usize` byte addresses. The caller owns bounds, align
 
 ### `use std.net` (Zero-CRT `lml/net` IPv4 + TCP streams/listeners)
 - `pub type Endpoint { pub ip_be: u32, pub port: u16 }` | `net.parse_endpoint(host_port: str) -> Result<Endpoint, str>`
-- `pub type TcpStream : Drop { pub fd: i64 }` (auto-closes on scope exit):
+- `pub type TcpStream : Drop` (private descriptor, auto-closes on scope exit):
   - `TcpStream.connect(endpoint: str, timeout_secs: i32) -> Result<TcpStream, str>`
   - `TcpStream.connect_ipv4(ip_be: u32, port: u16, timeout_secs: i32) -> Result<TcpStream, str>`
   - `.send_bytes(data: [u8]) -> Result<(), str>` | `.send_text(data: str) -> Result<(), str>`
@@ -197,14 +197,14 @@ Trusted raw operations use `usize` byte addresses. The caller owns bounds, align
 ### `use std.http` (On-demand `lml/http` HTTP/HTTPS client)
 - Importing `std.http` selects the dynamic CRT and OpenSSL 3 on Linux or WinHTTP on Windows. This module is unavailable on macOS. `std.http1` keeps the default link mode on all five targets.
 - `pub type ParsedUrl { pub secure: bool, pub host: str, pub port: u16, pub target: str }` | `http.parse_url(url: str) -> Result<ParsedUrl, str>`
-- Supply a nonempty host without ASCII spaces or control bytes. Bracketed hosts retain their brackets. Explicit ports use decimal digits only (`1..=65535`).
-- `target` contains the path and query. A missing path becomes `/` (including `/?q=1`). Literal `#` starts a fragment excluded from the host and request. Percent escapes remain unchanged.
+- Supply a nonempty host without ASCII spaces, control bytes, `@` userinfo, or disallowed host characters. Bracketed hosts retain their brackets. Explicit ports use decimal digits only (`1..=65535`).
+- `target` contains the path and query and rejects ASCII spaces or control bytes (`<= 32` or `127`). A missing path becomes `/` (including `/?q=1`). Literal `#` starts a fragment excluded from the host and request. Percent escapes remain unchanged.
 - `pub type HttpResponse { pub status: i32, pub body: [u8] }` + `.body_text() -> Result<str, str>`
-- `http.get(url: str) -> Result<HttpResponse, str>` | `http.post(url, body: str, content_type: str) -> Result<HttpResponse, str>`
+- `http.get(url: str) -> Result<HttpResponse, str>` | `http.post(url, body: str, content_type: str) -> Result<HttpResponse, str>` (`content_type` rejects control bytes `< 32` or `127`, including `\r`, `\n`, and NUL)
 - `http.request(method, url, headers: str, body: [u8], timeout_ms: i32) -> Result<HttpResponse, str>` omits headers only for `""` and stops before dispatch on conversion failure.
 
 ### `use std.process` / `use std.http1`
-- `process.run_filter(argv: [str], input: str) -> Result<str, str>` — absolute executable, no shell/PATH search; pass only trusted programs. Bounded synchronous filter (avoid full-duplex workloads). Nonzero exit or unsupported backend → `err`; Linux/macOS, not Windows.
+- `process.run_filter(argv: [str], input: str) -> Result<str, str>` — absolute executable, no shell/PATH search; pass only trusted programs. Uses POSIX duplex pipe I/O on Linux/macOS (safe for >64 KiB full-duplex filters); nonzero exit or unsupported backend (Windows) → `err`.
 - `http1.post_json(url, body: str) -> Result<str, str>` — plaintext `http://` IPv4/localhost POST; returns the body for 2xx responses. No TLS, redirects or authentication. Use `std.http` for HTTPS.
 
 Native calls borrow read-only inputs until they return. A `take` input belongs to the callee once the call begins. The compiler checks shared declarations against the linked runtime signatures.

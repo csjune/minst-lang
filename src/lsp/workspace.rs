@@ -1,7 +1,8 @@
 //! Full-sync editor snapshots. Module loading visits transitive and missing
 //! paths, so a newly opened, never-saved file can resolve an earlier E219.
 use super::{
-    JsonVal, Positions, diagnostic_to_lsp, path_to_uri, uri_to_path, write_rpc_notification,
+    JsonVal, Positions, compute_line_starts, diagnostic_to_lsp, path_to_uri, uri_to_path,
+    write_rpc_notification,
 };
 use crate::{
     checker::bindings::Index,
@@ -49,8 +50,24 @@ pub(super) struct Snapshot {
     pub diagnostics: Vec<Diagnostic>,
     pub index: Option<Rc<Index>>,
     pub targets: HashMap<String, (String, String)>,
+    pub line_starts: Rc<[usize]>,
+    target_line_starts: HashMap<String, Rc<[usize]>>,
     dependencies: HashSet<PathBuf>,
     disk: HashMap<PathBuf, Stamp>,
+}
+
+impl Snapshot {
+    pub(super) fn positions<'a>(&self, source: &'a str) -> Positions<'a> {
+        Positions::from_cached(source, &self.line_starts)
+    }
+
+    pub(super) fn target_positions<'a>(&self, file: &str, source: &'a str) -> Positions<'a> {
+        if let Some(starts) = self.target_line_starts.get(file) {
+            Positions::from_cached(source, starts)
+        } else {
+            Positions::new(source)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +98,7 @@ impl LspState {
 
     pub fn build(&self, uri: &str, source: &str) -> Snapshot {
         let mut targets = HashMap::new();
+        let mut target_line_starts = HashMap::new();
         let mut dependencies = HashSet::new();
         let mut disk = HashMap::new();
         let mut sites = EditorSites::default();
@@ -102,7 +120,9 @@ impl LspState {
                     };
                     (path_to_uri(&path.to_string_lossy()), src)
                 };
-                targets.insert(path.to_string_lossy().into_owned(), (target, text.clone()));
+                let file_key = path.to_string_lossy().into_owned();
+                target_line_starts.insert(file_key.clone(), compute_line_starts(&text));
+                targets.insert(file_key, (target, text.clone()));
                 Ok(Some(text))
             },
         );
@@ -119,6 +139,8 @@ impl LspState {
             diagnostics,
             index,
             targets,
+            line_starts: compute_line_starts(source),
+            target_line_starts,
             dependencies,
             disk,
         }
@@ -186,7 +208,7 @@ impl LspState {
                 if !changed {
                     continue;
                 }
-                let lines = Positions::new(source);
+                let lines = snapshot.positions(source);
                 let file = uri_to_path(root);
                 let diagnostics = snapshot
                     .diagnostics

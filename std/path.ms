@@ -45,6 +45,10 @@ fn component(p: str, strip_extension: bool) -> str {
             cut = start
         }
     }
+    if cut == start ||
+    (end - start == 2 && cut == start + 1 && __minst_str_byte_at(p, start) == 46) {
+        cut = end
+    }
     return __minst_str_slice(p, start, cut)
 }
 

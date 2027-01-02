@@ -334,6 +334,11 @@ fn is_unary_minus(prev_non_ws: Option<&TokKind>) -> bool {
                 | "-="
                 | "*="
                 | "/="
+                | "&="
+                | "|="
+                | "^="
+                | "<<="
+                | ">>="
                 | "=="
                 | "!="
                 | "<"
@@ -345,8 +350,14 @@ fn is_unary_minus(prev_non_ws: Option<&TokKind>) -> bool {
                 | "*"
                 | "/"
                 | "%"
+                | "&"
+                | "|"
+                | "^"
+                | "<<"
+                | ">>"
                 | "&&"
                 | "||"
+                | "??"
                 | ".."
                 | "..="
                 | "|>"
@@ -362,6 +373,54 @@ fn is_unary_minus(prev_non_ws: Option<&TokKind>) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopItemKind {
+    Use,
+    Const,
+    Extern,
+    Other,
+}
+
+fn same_grouped_top_kind(prev: TopItemKind, cur: TopItemKind) -> bool {
+    matches!(
+        (prev, cur),
+        (TopItemKind::Use, TopItemKind::Use)
+            | (TopItemKind::Const, TopItemKind::Const)
+            | (TopItemKind::Extern, TopItemKind::Extern)
+    )
+}
+
+fn next_non_trivia_tok(toks: &[FmtTok], after: usize) -> Option<&TokKind> {
+    let mut k = after + 1;
+    while k < toks.len() {
+        match &toks[k].kind {
+            TokKind::Newline | TokKind::LineComment(_) | TokKind::BlockComment(_) => {
+                k += 1;
+            }
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+fn top_item_kind(toks: &[FmtTok], i: usize) -> Option<TopItemKind> {
+    let TokKind::Word(w) = &toks[i].kind else {
+        return None;
+    };
+    match w.as_str() {
+        "use" => Some(TopItemKind::Use),
+        "const" => Some(TopItemKind::Const),
+        "extern" => Some(TopItemKind::Extern),
+        "fn" | "type" | "enum" | "trait" | "test" => Some(TopItemKind::Other),
+        "pub" => match next_non_trivia_tok(toks, i) {
+            Some(TokKind::Word(nw)) if nw == "const" => Some(TopItemKind::Const),
+            Some(TokKind::Word(nw)) if nw == "extern" => Some(TopItemKind::Extern),
+            _ => Some(TopItemKind::Other),
+        },
+        _ => None,
+    }
+}
+
 fn render_tokens(toks: &[FmtTok], inline_braces: &HashSet<usize>) -> String {
     let mut out = String::new();
     let mut indent: usize = 0;
@@ -371,9 +430,7 @@ fn render_tokens(toks: &[FmtTok], inline_braces: &HashSet<usize>) -> String {
     let mut line_start = true;
     let mut prev_on_line: Option<(usize, &TokKind)> = None;
     let mut blank_lines: usize = 0;
-    let mut top_level_had_item = false;
-    let mut prev_top_was_use = false;
-    let mut current_top_is_use = false;
+    let mut prev_top_kind: Option<TopItemKind> = None;
 
     let push_indent = |out: &mut String, level: usize| {
         for _ in 0..level {
@@ -475,23 +532,18 @@ fn render_tokens(toks: &[FmtTok], inline_braces: &HashSet<usize>) -> String {
             let suppress_blank =
                 is_close_brace || is_close_paren || is_close_bracket || out.ends_with("{\n");
             let is_top_level = indent == 0 && paren_depth == 0 && bracket_depth == 0;
-            let starting_use = matches!(&tok.kind, TokKind::Word(w) if w == "use");
-            let starting_top_item = is_top_level
-                && matches!(
-                    &tok.kind,
-                    TokKind::Word(w)
-                        if matches!(
-                            w.as_str(),
-                            "fn" | "pub" | "extern" | "type" | "enum" | "trait" | "use" | "test"
-                        )
-                );
+            let top_kind = if is_top_level {
+                top_item_kind(toks, i)
+            } else {
+                None
+            };
 
             if !out.is_empty() && !suppress_blank {
                 if blank_lines > 0 {
                     out.push('\n');
-                } else if starting_top_item
-                    && top_level_had_item
-                    && !(prev_top_was_use && starting_use)
+                } else if let Some(cur_kind) = top_kind
+                    && let Some(prev_kind) = prev_top_kind
+                    && !same_grouped_top_kind(prev_kind, cur_kind)
                     && !out.ends_with("\n\n")
                 {
                     // Ensure blank line between top-level items (unless attached comment was just emitted)
@@ -502,8 +554,8 @@ fn render_tokens(toks: &[FmtTok], inline_braces: &HashSet<usize>) -> String {
             }
             blank_lines = 0;
 
-            if starting_top_item {
-                current_top_is_use = starting_use;
+            if let Some(cur_kind) = top_kind {
+                prev_top_kind = Some(cur_kind);
             }
 
             let continuation =
@@ -556,22 +608,6 @@ fn render_tokens(toks: &[FmtTok], inline_braces: &HashSet<usize>) -> String {
             paren_depth += 1;
         } else if matches!(&tok.kind, TokKind::Sym(s) if s == "[") {
             bracket_depth += 1;
-        }
-
-        if indent == 0 && paren_depth == 0 && bracket_depth == 0 {
-            if is_close_brace && !is_inline_close {
-                top_level_had_item = true;
-                prev_top_was_use = false;
-            } else if current_top_is_use
-                && matches!(
-                    toks.get(i + 1).map(|t| &t.kind),
-                    Some(TokKind::Newline) | None
-                )
-            {
-                top_level_had_item = true;
-                prev_top_was_use = true;
-                current_top_is_use = false;
-            }
         }
 
         i += 1;
@@ -652,6 +688,11 @@ fn needs_space_between(
         return true;
     }
 
+    // Unary `-`: no space after unary `-`, including before `(` as in `-(y + 1)`!
+    if matches!(prev, TokKind::Sym(s) if s == "-") {
+        return !is_unary_minus(prev_non_trivia_tok(toks, prev_i));
+    }
+
     // `(` after call callee / fn name / constructor / `)` / `]` has no space; after control keywords has space
     if matches!(cur, TokKind::Sym(s) if s == "(") {
         return match prev {
@@ -685,11 +726,6 @@ fn needs_space_between(
         };
     }
 
-    // Unary `-`: no space after unary `-`!
-    if matches!(prev, TokKind::Sym(s) if s == "-") {
-        return !is_unary_minus(prev_non_trivia_tok(toks, prev_i));
-    }
-
     // `{` opening block or struct lit gets a space unless after `(` or `[`
     if matches!(cur, TokKind::Sym(s) if s == "{") {
         return !matches!(prev, TokKind::Sym(s) if matches!(s.as_str(), "(" | "["));
@@ -719,4 +755,107 @@ fn prev_non_trivia_tok(toks: &[FmtTok], before: usize) -> Option<&TokKind> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fmt(src: &str) -> String {
+        let once = format_source("test.ms", src).expect("first format");
+        let twice = format_source("test.ms", &once).expect("second format");
+        assert_eq!(once, twice, "formatter must be idempotent");
+        once
+    }
+
+    #[test]
+    fn unary_minus_spacing_after_bitwise_coalesce_and_before_parens() {
+        let src = r#"fn main() {
+    var v = 1
+    let a = x ?? -1
+    let b = v & -1
+    let c = v | -1
+    let d = v ^ -1
+    let e = v << -1
+    let f = v >> -1
+    v &= -1
+    v |= -1
+    v ^= -1
+    v <<= -1
+    v >>= -1
+    let g = -(v + 1)
+    let h = v - (v + 1)
+    let k = x ?? -(v + 1)
+}
+"#;
+        let out = fmt(src);
+        for expected in [
+            "let a = x ?? -1",
+            "let b = v & -1",
+            "let c = v | -1",
+            "let d = v ^ -1",
+            "let e = v << -1",
+            "let f = v >> -1",
+            "v &= -1",
+            "v |= -1",
+            "v ^= -1",
+            "v <<= -1",
+            "v >>= -1",
+            "let g = -(v + 1)",
+            "let h = v - (v + 1)",
+            "let k = x ?? -(v + 1)",
+        ] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn blank_lines_between_top_level_items_and_grouped_decls_without_use() {
+        let src = r#"const A: i32 = 1
+pub const B: i32 = 2
+extern fn ext_a()
+pub extern fn ext_b()
+fn one() {}
+fn two() {}
+type Empty {}
+enum Color { Red }
+test "ok" { assert true }
+fn main() {
+    print(A + B)
+}
+"#;
+        let out = fmt(src);
+        let expected = "\
+const A: i32 = 1
+pub const B: i32 = 2
+
+extern fn ext_a()
+pub extern fn ext_b()
+
+fn one() {}
+
+fn two() {}
+
+type Empty {}
+
+enum Color { Red }
+
+test \"ok\" { assert true }
+
+fn main() {
+    print(A + B)
+}
+";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn consecutive_use_statements_remain_grouped() {
+        let src = "use std.str\nuse std.list\nconst X: i32 = 1\nconst Y: i32 = 2\nfn main() {}\n";
+        let out = fmt(src);
+        assert_eq!(
+            out,
+            "use std.str\nuse std.list\n\nconst X: i32 = 1\nconst Y: i32 = 2\n\nfn main() {}\n"
+        );
+    }
 }

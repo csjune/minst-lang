@@ -1435,6 +1435,207 @@ store_item:
                 fb.emit(format!("call void @__minst_free(ptr {})", p));
                 Some(("0".to_string(), IrType::Unit))
             }
+            "__minst_json_arr_data" if args.len() == 1 => {
+                let val_ty = IrType::Enum("std.json.Value".to_string());
+                let list_ty = IrType::List(Box::new(val_ty));
+                let mut cleanup = Vec::new();
+                let (lv, _) = self.emit_read_value(fb, &args[0].expr, Some(&list_ty), &mut cleanup);
+                let p = fb.tmp();
+                let addr = fb.tmp();
+                fb.emit(format!("{p} = extractvalue %MinstList {lv}, 0"));
+                fb.emit(format!("{addr} = ptrtoint ptr {p} to i64"));
+                self.release_read_args(fb, cleanup);
+                Some((addr, IrType::Int(IntKind::Usize)))
+            }
+            "__minst_json_arr_elem_addr" if args.len() == 2 => {
+                let val_lty = IrType::Enum("std.json.Value".to_string()).llvm_val_ty();
+                let (dv, dt) =
+                    self.emit_expr(fb, &args[0].expr, Some(&IrType::Int(IntKind::Usize)));
+                let (iv, it) =
+                    self.emit_expr(fb, &args[1].expr, Some(&IrType::Int(IntKind::Usize)));
+                let d64 = self.coerce_value(fb, dv, &dt, &IrType::Int(IntKind::I64));
+                let i64v = self.coerce_value(fb, iv, &it, &IrType::Int(IntKind::I64));
+                let base = fb.tmp();
+                let ep = fb.tmp();
+                let addr = fb.tmp();
+                fb.emit(format!("{base} = inttoptr i64 {d64} to ptr"));
+                fb.emit(format!(
+                    "{ep} = getelementptr inbounds {val_lty}, ptr {base}, i64 {i64v}"
+                ));
+                fb.emit(format!("{addr} = ptrtoint ptr {ep} to i64"));
+                Some((addr, IrType::Int(IntKind::Usize)))
+            }
+            "__minst_json_obj_data" | "__minst_json_obj_slots" if args.len() == 1 => {
+                let val_ty = IrType::Enum("std.json.Value".to_string());
+                let map_ty = IrType::Map(Box::new(IrType::Str), Box::new(val_ty));
+                let mut cleanup = Vec::new();
+                let (mv, _) = self.emit_read_value(fb, &args[0].expr, Some(&map_ty), &mut cleanup);
+                let out = if fname == "__minst_json_obj_data" {
+                    let p = fb.tmp();
+                    let addr = fb.tmp();
+                    fb.emit(format!("{p} = extractvalue %MinstMap {mv}, 0"));
+                    fb.emit(format!("{addr} = ptrtoint ptr {p} to i64"));
+                    addr
+                } else {
+                    let slots = fb.tmp();
+                    fb.emit(format!("{slots} = extractvalue %MinstMap {mv}, 2"));
+                    slots
+                };
+                self.release_read_args(fb, cleanup);
+                Some((out, IrType::Int(IntKind::Usize)))
+            }
+            "__minst_json_obj_entry_alive"
+            | "__minst_json_obj_entry_key"
+            | "__minst_json_obj_entry_val_addr"
+                if args.len() == 2 =>
+            {
+                let val_lty = IrType::Enum("std.json.Value".to_string()).llvm_val_ty();
+                let entry_lty = format!("{{ i8, {}, {} }}", IrType::Str.llvm_val_ty(), val_lty);
+                let (ev, et) =
+                    self.emit_expr(fb, &args[0].expr, Some(&IrType::Int(IntKind::Usize)));
+                let (iv, it) =
+                    self.emit_expr(fb, &args[1].expr, Some(&IrType::Int(IntKind::Usize)));
+                let e64 = self.coerce_value(fb, ev, &et, &IrType::Int(IntKind::I64));
+                let i64v = self.coerce_value(fb, iv, &it, &IrType::Int(IntKind::I64));
+                let base = fb.tmp();
+                let ep = fb.tmp();
+                fb.emit(format!("{base} = inttoptr i64 {e64} to ptr"));
+                fb.emit(format!(
+                    "{ep} = getelementptr inbounds {entry_lty}, ptr {base}, i64 {i64v}"
+                ));
+                match fname {
+                    "__minst_json_obj_entry_alive" => {
+                        let ap = fb.tmp();
+                        let alive = fb.tmp();
+                        let ok = fb.tmp();
+                        fb.emit(format!(
+                            "{ap} = getelementptr inbounds {entry_lty}, ptr {ep}, i32 0, i32 0"
+                        ));
+                        fb.emit(format!("{alive} = load i8, ptr {ap}"));
+                        fb.emit(format!("{ok} = icmp eq i8 {alive}, 1"));
+                        Some((ok, IrType::Bool))
+                    }
+                    "__minst_json_obj_entry_key" => {
+                        let kp = fb.tmp();
+                        let k = fb.tmp();
+                        let borrowed = fb.tmp();
+                        fb.emit(format!(
+                            "{kp} = getelementptr inbounds {entry_lty}, ptr {ep}, i32 0, i32 1"
+                        ));
+                        fb.emit(format!("{k} = load %MinstStr, ptr {kp}"));
+                        // Borrowed view (cap = 0): zero clone, zero double-free;
+                        // caller keeps the root json.Value borrowed across the read.
+                        fb.emit(format!("{borrowed} = insertvalue %MinstStr {k}, i64 0, 2"));
+                        Some((borrowed, IrType::Str))
+                    }
+                    _ => {
+                        let vp = fb.tmp();
+                        let addr = fb.tmp();
+                        fb.emit(format!(
+                            "{vp} = getelementptr inbounds {entry_lty}, ptr {ep}, i32 0, i32 2"
+                        ));
+                        fb.emit(format!("{addr} = ptrtoint ptr {vp} to i64"));
+                        Some((addr, IrType::Int(IntKind::Usize)))
+                    }
+                }
+            }
+            "__minst_json_val_tag" if args.len() == 1 => {
+                let val_lty = IrType::Enum("std.json.Value".to_string()).llvm_val_ty();
+                let (av, at) =
+                    self.emit_expr(fb, &args[0].expr, Some(&IrType::Int(IntKind::Usize)));
+                let a64 = self.coerce_value(fb, av, &at, &IrType::Int(IntKind::I64));
+                let p = fb.tmp();
+                let tp = fb.tmp();
+                let tag = fb.tmp();
+                fb.emit(format!("{p} = inttoptr i64 {a64} to ptr"));
+                fb.emit(format!(
+                    "{tp} = getelementptr inbounds {val_lty}, ptr {p}, i32 0, i32 0"
+                ));
+                fb.emit(format!("{tag} = load i32, ptr {tp}"));
+                Some((tag, IrType::Int(IntKind::I32)))
+            }
+            "__minst_json_val_bool"
+            | "__minst_json_val_int"
+            | "__minst_json_val_float"
+            | "__minst_json_val_str"
+            | "__minst_json_val_arr_data"
+            | "__minst_json_val_arr_len"
+            | "__minst_json_val_obj_data"
+            | "__minst_json_val_obj_slots"
+                if args.len() == 1 =>
+            {
+                let variant = match fname {
+                    "__minst_json_val_bool" => "Bool",
+                    "__minst_json_val_int" => "Int",
+                    "__minst_json_val_float" => "Float",
+                    "__minst_json_val_str" => "Str",
+                    "__minst_json_val_arr_data" | "__minst_json_val_arr_len" => "Array",
+                    _ => "Object",
+                };
+                let Some(el) = self.enum_layouts.get("std.json.Value").cloned() else {
+                    self.error("E304", span, "missing layout for std.json.Value");
+                    return None;
+                };
+                let Some(vl) = el.variants.get(variant) else {
+                    self.error("E304", span, format!("missing std.json.Value.{variant}"));
+                    return None;
+                };
+                let val_lty = IrType::Enum("std.json.Value".to_string()).llvm_val_ty();
+                let pay_lty = vl.payload_llvm_ty();
+                let fty = vl.field_types[0].clone();
+                let (av, at) =
+                    self.emit_expr(fb, &args[0].expr, Some(&IrType::Int(IntKind::Usize)));
+                let a64 = self.coerce_value(fb, av, &at, &IrType::Int(IntKind::I64));
+                let p = fb.tmp();
+                let pay = fb.tmp();
+                let fp = fb.tmp();
+                let raw = fb.tmp();
+                fb.emit(format!("{p} = inttoptr i64 {a64} to ptr"));
+                fb.emit(format!(
+                    "{pay} = getelementptr inbounds {val_lty}, ptr {p}, i32 0, i32 1"
+                ));
+                fb.emit(format!(
+                    "{fp} = getelementptr inbounds {pay_lty}, ptr {pay}, i32 0, i32 0"
+                ));
+                fb.emit(format!("{raw} = load {}, ptr {fp}", fty.llvm_val_ty()));
+                match fname {
+                    "__minst_json_val_bool" | "__minst_json_val_int" | "__minst_json_val_float" => {
+                        Some((raw, fty))
+                    }
+                    "__minst_json_val_str" => {
+                        let borrowed = fb.tmp();
+                        // Borrowed view (cap = 0): zero clone, zero double-free.
+                        fb.emit(format!(
+                            "{borrowed} = insertvalue %MinstStr {raw}, i64 0, 2"
+                        ));
+                        Some((borrowed, IrType::Str))
+                    }
+                    "__minst_json_val_arr_data" => {
+                        let dp = fb.tmp();
+                        let addr = fb.tmp();
+                        fb.emit(format!("{dp} = extractvalue %MinstList {raw}, 0"));
+                        fb.emit(format!("{addr} = ptrtoint ptr {dp} to i64"));
+                        Some((addr, IrType::Int(IntKind::Usize)))
+                    }
+                    "__minst_json_val_arr_len" => {
+                        let n = fb.tmp();
+                        fb.emit(format!("{n} = extractvalue %MinstList {raw}, 1"));
+                        Some((n, IrType::Int(IntKind::Usize)))
+                    }
+                    "__minst_json_val_obj_data" => {
+                        let ep = fb.tmp();
+                        let addr = fb.tmp();
+                        fb.emit(format!("{ep} = extractvalue %MinstMap {raw}, 0"));
+                        fb.emit(format!("{addr} = ptrtoint ptr {ep} to i64"));
+                        Some((addr, IrType::Int(IntKind::Usize)))
+                    }
+                    _ => {
+                        let slots = fb.tmp();
+                        fb.emit(format!("{slots} = extractvalue %MinstMap {raw}, 2"));
+                        Some((slots, IrType::Int(IntKind::Usize)))
+                    }
+                }
+            }
             _ => None,
         }
     }
@@ -1553,229 +1754,161 @@ store_item:
                 ));
                 (r, res_ty)
             }
-            IrType::Int(kind @ (IntKind::I8 | IntKind::I16 | IntKind::I32)) => {
-                let (min_v, max_v, bits_ty): (i64, i64, &str) = match kind {
-                    IntKind::I8 => (i8::MIN as i64, i8::MAX as i64, "i8"),
-                    IntKind::I16 => (i16::MIN as i64, i16::MAX as i64, "i16"),
-                    IntKind::I32 => (i32::MIN as i64, i32::MAX as i64, "i32"),
-                    _ => unreachable!(),
-                };
-                let raw = fb.tmp();
-                fb.emit(format!(
-                    "{} = call {{ i8, i64, %MinstStr }} @__minst_parse_i64(%MinstStr {})",
-                    raw, sval
-                ));
-                let slot = fb.alloca("parse_res", &res_lty);
-                let tag = fb.tmp();
-                let is_ok = fb.tmp();
-                fb.emit(format!(
-                    "{} = extractvalue {{ i8, i64, %MinstStr }} {}, 0",
-                    tag, raw
-                ));
-                fb.emit(format!("{} = icmp eq i8 {}, 0", is_ok, tag));
-                let check_lbl = fb.label("parse.range");
-                let err_lbl = fb.label("parse.err");
-                let ok_lbl = fb.label("parse.ok");
-                let oor_lbl = fb.label("parse.oor");
-                let done_lbl = fb.label("parse.done");
-                fb.emit(format!(
-                    "br i1 {}, label %{}, label %{}",
-                    is_ok, check_lbl, err_lbl
-                ));
-
-                fb.start_block(&check_lbl);
-                let val64 = fb.tmp();
-                let ge = fb.tmp();
-                let le = fb.tmp();
-                let in_rng = fb.tmp();
-                fb.emit(format!(
-                    "{} = extractvalue {{ i8, i64, %MinstStr }} {}, 1",
-                    val64, raw
-                ));
-                fb.emit(format!("{} = icmp sge i64 {}, {}", ge, val64, min_v));
-                fb.emit(format!("{} = icmp sle i64 {}, {}", le, val64, max_v));
-                fb.emit(format!("{} = and i1 {}, {}", in_rng, ge, le));
-                fb.emit(format!(
-                    "br i1 {}, label %{}, label %{}",
-                    in_rng, ok_lbl, oor_lbl
-                ));
-
-                fb.start_block(&ok_lbl);
-                let narrow = fb.tmp();
-                let r0 = fb.tmp();
-                let r1 = fb.tmp();
-                fb.emit(format!("{} = trunc i64 {} to {}", narrow, val64, bits_ty));
-                fb.emit(format!(
-                    "{} = insertvalue {} zeroinitializer, i8 0, 0",
-                    r0, res_lty
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue {} {}, {} {}, 1",
-                    r1, res_lty, r0, bits_ty, narrow
-                ));
-                fb.emit(format!("store {} {}, ptr {}", res_lty, r1, slot));
-                fb.emit(format!("br label %{}", done_lbl));
-
-                fb.start_block(&oor_lbl);
-                let es0 = fb.tmp();
-                let es1 = fb.tmp();
-                let er0 = fb.tmp();
-                let er1 = fb.tmp();
-                fb.emit(format!(
-                    "{} = insertvalue %MinstStr zeroinitializer, ptr @.err_parse_range, 0",
-                    es0
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue %MinstStr {}, i64 20, 1",
-                    es1, es0
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue {} zeroinitializer, i8 1, 0",
-                    er0, res_lty
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue {} {}, %MinstStr {}, 2",
-                    er1, res_lty, er0, es1
-                ));
-                fb.emit(format!("store {} {}, ptr {}", res_lty, er1, slot));
-                fb.emit(format!("br label %{}", done_lbl));
-
-                fb.start_block(&err_lbl);
-                let e_msg = fb.tmp();
-                let pe0 = fb.tmp();
-                let pe1 = fb.tmp();
-                fb.emit(format!(
-                    "{} = extractvalue {{ i8, i64, %MinstStr }} {}, 2",
-                    e_msg, raw
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue {} zeroinitializer, i8 1, 0",
-                    pe0, res_lty
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue {} {}, %MinstStr {}, 2",
-                    pe1, res_lty, pe0, e_msg
-                ));
-                fb.emit(format!("store {} {}, ptr {}", res_lty, pe1, slot));
-                fb.emit(format!("br label %{}", done_lbl));
-
-                fb.start_block(&done_lbl);
-                let out = fb.tmp();
-                fb.emit(format!("{} = load {}, ptr {}", out, res_lty, slot));
-                (out, res_ty)
-            }
-            IrType::Int(kind @ (IntKind::U8 | IntKind::U16 | IntKind::U32)) => {
-                let (max_v, bits_ty): (u64, &str) = match kind {
-                    IntKind::U8 => (u8::MAX as u64, "i8"),
-                    IntKind::U16 => (u16::MAX as u64, "i16"),
-                    IntKind::U32 => (u32::MAX as u64, "i32"),
-                    _ => unreachable!(),
-                };
-                let raw = fb.tmp();
-                fb.emit(format!(
-                    "{} = call {{ i8, i64, %MinstStr }} @__minst_parse_u64(%MinstStr {})",
-                    raw, sval
-                ));
-                let slot = fb.alloca("parse_res", &res_lty);
-                let tag = fb.tmp();
-                let is_ok = fb.tmp();
-                fb.emit(format!(
-                    "{} = extractvalue {{ i8, i64, %MinstStr }} {}, 0",
-                    tag, raw
-                ));
-                fb.emit(format!("{} = icmp eq i8 {}, 0", is_ok, tag));
-                let check_lbl = fb.label("parse.range");
-                let err_lbl = fb.label("parse.err");
-                let ok_lbl = fb.label("parse.ok");
-                let oor_lbl = fb.label("parse.oor");
-                let done_lbl = fb.label("parse.done");
-                fb.emit(format!(
-                    "br i1 {}, label %{}, label %{}",
-                    is_ok, check_lbl, err_lbl
-                ));
-
-                fb.start_block(&check_lbl);
-                let val64 = fb.tmp();
-                let le = fb.tmp();
-                fb.emit(format!(
-                    "{} = extractvalue {{ i8, i64, %MinstStr }} {}, 1",
-                    val64, raw
-                ));
-                fb.emit(format!("{} = icmp ule i64 {}, {}", le, val64, max_v));
-                fb.emit(format!(
-                    "br i1 {}, label %{}, label %{}",
-                    le, ok_lbl, oor_lbl
-                ));
-
-                fb.start_block(&ok_lbl);
-                let narrow = fb.tmp();
-                let r0 = fb.tmp();
-                let r1 = fb.tmp();
-                fb.emit(format!("{} = trunc i64 {} to {}", narrow, val64, bits_ty));
-                fb.emit(format!(
-                    "{} = insertvalue {} zeroinitializer, i8 0, 0",
-                    r0, res_lty
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue {} {}, {} {}, 1",
-                    r1, res_lty, r0, bits_ty, narrow
-                ));
-                fb.emit(format!("store {} {}, ptr {}", res_lty, r1, slot));
-                fb.emit(format!("br label %{}", done_lbl));
-
-                fb.start_block(&oor_lbl);
-                let es0 = fb.tmp();
-                let es1 = fb.tmp();
-                let er0 = fb.tmp();
-                let er1 = fb.tmp();
-                fb.emit(format!(
-                    "{} = insertvalue %MinstStr zeroinitializer, ptr @.err_parse_range, 0",
-                    es0
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue %MinstStr {}, i64 20, 1",
-                    es1, es0
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue {} zeroinitializer, i8 1, 0",
-                    er0, res_lty
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue {} {}, %MinstStr {}, 2",
-                    er1, res_lty, er0, es1
-                ));
-                fb.emit(format!("store {} {}, ptr {}", res_lty, er1, slot));
-                fb.emit(format!("br label %{}", done_lbl));
-
-                fb.start_block(&err_lbl);
-                let e_msg = fb.tmp();
-                let pe0 = fb.tmp();
-                let pe1 = fb.tmp();
-                fb.emit(format!(
-                    "{} = extractvalue {{ i8, i64, %MinstStr }} {}, 2",
-                    e_msg, raw
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue {} zeroinitializer, i8 1, 0",
-                    pe0, res_lty
-                ));
-                fb.emit(format!(
-                    "{} = insertvalue {} {}, %MinstStr {}, 2",
-                    pe1, res_lty, pe0, e_msg
-                ));
-                fb.emit(format!("store {} {}, ptr {}", res_lty, pe1, slot));
-                fb.emit(format!("br label %{}", done_lbl));
-
-                fb.start_block(&done_lbl);
-                let out = fb.tmp();
-                fb.emit(format!("{} = load {}, ptr {}", out, res_lty, slot));
-                (out, res_ty)
-            }
+            IrType::Int(
+                kind @ (IntKind::I8
+                | IntKind::I16
+                | IntKind::I32
+                | IntKind::U8
+                | IntKind::U16
+                | IntKind::U32),
+            ) => self.emit_parse_narrow_int(fb, sval, *kind, res_ty),
             _ => {
                 self.error("E304", span, "unsupported target type for `parse<T>`");
                 ("zeroinitializer".to_string(), res_ty)
             }
         }
+    }
+
+    fn emit_parse_narrow_int(
+        &self,
+        fb: &mut FnBuilder,
+        sval: String,
+        kind: IntKind,
+        res_ty: IrType,
+    ) -> (String, IrType) {
+        let res_lty = res_ty.llvm_val_ty();
+        let bits_ty = kind.llvm_ty();
+        let parser_sym = if kind.is_signed() {
+            "@__minst_parse_i64"
+        } else {
+            "@__minst_parse_u64"
+        };
+        let raw = fb.tmp();
+        fb.emit(format!(
+            "{} = call {{ i8, i64, %MinstStr }} {}(%MinstStr {})",
+            raw, parser_sym, sval
+        ));
+        let slot = fb.alloca("parse_res", &res_lty);
+        let tag = fb.tmp();
+        let is_ok = fb.tmp();
+        fb.emit(format!(
+            "{} = extractvalue {{ i8, i64, %MinstStr }} {}, 0",
+            tag, raw
+        ));
+        fb.emit(format!("{} = icmp eq i8 {}, 0", is_ok, tag));
+        let check_lbl = fb.label("parse.range");
+        let err_lbl = fb.label("parse.err");
+        let ok_lbl = fb.label("parse.ok");
+        let oor_lbl = fb.label("parse.oor");
+        let done_lbl = fb.label("parse.done");
+        fb.emit(format!(
+            "br i1 {}, label %{}, label %{}",
+            is_ok, check_lbl, err_lbl
+        ));
+
+        fb.start_block(&check_lbl);
+        let val64 = fb.tmp();
+        fb.emit(format!(
+            "{} = extractvalue {{ i8, i64, %MinstStr }} {}, 1",
+            val64, raw
+        ));
+        let in_rng = match kind {
+            IntKind::I8 | IntKind::I16 | IntKind::I32 => {
+                let (min_v, max_v): (i64, i64) = match kind {
+                    IntKind::I8 => (i8::MIN as i64, i8::MAX as i64),
+                    IntKind::I16 => (i16::MIN as i64, i16::MAX as i64),
+                    IntKind::I32 => (i32::MIN as i64, i32::MAX as i64),
+                    _ => unreachable!(),
+                };
+                let ge = fb.tmp();
+                let le = fb.tmp();
+                let both = fb.tmp();
+                fb.emit(format!("{} = icmp sge i64 {}, {}", ge, val64, min_v));
+                fb.emit(format!("{} = icmp sle i64 {}, {}", le, val64, max_v));
+                fb.emit(format!("{} = and i1 {}, {}", both, ge, le));
+                both
+            }
+            IntKind::U8 | IntKind::U16 | IntKind::U32 => {
+                let max_v: u64 = match kind {
+                    IntKind::U8 => u8::MAX as u64,
+                    IntKind::U16 => u16::MAX as u64,
+                    IntKind::U32 => u32::MAX as u64,
+                    _ => unreachable!(),
+                };
+                let le = fb.tmp();
+                fb.emit(format!("{} = icmp ule i64 {}, {}", le, val64, max_v));
+                le
+            }
+            _ => unreachable!(),
+        };
+        fb.emit(format!(
+            "br i1 {}, label %{}, label %{}",
+            in_rng, ok_lbl, oor_lbl
+        ));
+
+        fb.start_block(&ok_lbl);
+        let narrow = fb.tmp();
+        let r0 = fb.tmp();
+        let r1 = fb.tmp();
+        fb.emit(format!("{} = trunc i64 {} to {}", narrow, val64, bits_ty));
+        fb.emit(format!(
+            "{} = insertvalue {} zeroinitializer, i8 0, 0",
+            r0, res_lty
+        ));
+        fb.emit(format!(
+            "{} = insertvalue {} {}, {} {}, 1",
+            r1, res_lty, r0, bits_ty, narrow
+        ));
+        fb.emit(format!("store {} {}, ptr {}", res_lty, r1, slot));
+        fb.emit(format!("br label %{}", done_lbl));
+
+        fb.start_block(&oor_lbl);
+        let es0 = fb.tmp();
+        let es1 = fb.tmp();
+        let er0 = fb.tmp();
+        let er1 = fb.tmp();
+        fb.emit(format!(
+            "{} = insertvalue %MinstStr zeroinitializer, ptr @.err_parse_range, 0",
+            es0
+        ));
+        fb.emit(format!(
+            "{} = insertvalue %MinstStr {}, i64 20, 1",
+            es1, es0
+        ));
+        fb.emit(format!(
+            "{} = insertvalue {} zeroinitializer, i8 1, 0",
+            er0, res_lty
+        ));
+        fb.emit(format!(
+            "{} = insertvalue {} {}, %MinstStr {}, 2",
+            er1, res_lty, er0, es1
+        ));
+        fb.emit(format!("store {} {}, ptr {}", res_lty, er1, slot));
+        fb.emit(format!("br label %{}", done_lbl));
+
+        fb.start_block(&err_lbl);
+        let e_msg = fb.tmp();
+        let pe0 = fb.tmp();
+        let pe1 = fb.tmp();
+        fb.emit(format!(
+            "{} = extractvalue {{ i8, i64, %MinstStr }} {}, 2",
+            e_msg, raw
+        ));
+        fb.emit(format!(
+            "{} = insertvalue {} zeroinitializer, i8 1, 0",
+            pe0, res_lty
+        ));
+        fb.emit(format!(
+            "{} = insertvalue {} {}, %MinstStr {}, 2",
+            pe1, res_lty, pe0, e_msg
+        ));
+        fb.emit(format!("store {} {}, ptr {}", res_lty, pe1, slot));
+        fb.emit(format!("br label %{}", done_lbl));
+
+        fb.start_block(&done_lbl);
+        let out = fb.tmp();
+        fb.emit(format!("{} = load {}, ptr {}", out, res_lty, slot));
+        (out, res_ty)
     }
 }
 #[cfg(test)]

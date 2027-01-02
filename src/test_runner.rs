@@ -10,11 +10,11 @@ pub use generated::{Counterexample, GeneratedReport};
 pub use stats::{BudgetViolation, TestLimits, TestStats};
 
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use crate::CompileOptions;
 use crate::ast::{Item, TestDecl};
@@ -101,6 +101,21 @@ pub(crate) fn discover_ms_paths(
     Ok(files)
 }
 
+fn is_broken_symlink_error(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if e.raw_os_error() == Some(40) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if e.raw_os_error() == Some(62) {
+        return true;
+    }
+    false
+}
+
 fn visit_ms_path(
     path: &Path,
     seen: &mut HashSet<PathBuf>,
@@ -120,7 +135,17 @@ fn visit_ms_path(
     for entry in entries {
         let p = entry.path();
         let kind = entry.file_type()?;
-        if kind.is_dir() || (kind.is_symlink() && p.is_dir()) {
+        let is_dir = if kind.is_symlink() {
+            match fs::metadata(&p) {
+                Ok(meta) => meta.is_dir(),
+                // Skip dangling or cyclic symlinks discovered during directory traversal.
+                Err(e) if is_broken_symlink_error(&e) => continue,
+                Err(e) => return Err(e),
+            }
+        } else {
+            kind.is_dir()
+        };
+        if is_dir {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if matches!(name, "target" | "build" | "node_modules" | "private")
                 || name.starts_with('.')
@@ -164,18 +189,12 @@ fn extract_tests(file: &str, src: &str, explicit: bool) -> Result<Vec<TestDecl>,
     Ok(tests)
 }
 
-fn unique_test_bin(idx: usize) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    env::temp_dir().join(format!(
-        "minst_test_bin_{}_{}_{}{}",
-        std::process::id(),
-        idx,
-        nanos,
-        env::consts::EXE_SUFFIX
-    ))
+struct TestBinGuard(PathBuf);
+
+impl Drop for TestBinGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 pub fn run_tests(path: &Path, filter: Option<&str>, opt_level: &str) -> TestRunReport {
@@ -243,7 +262,7 @@ pub fn run_tests_configured(
         return report;
     }
 
-    for (file_idx, file_path) in files.iter().enumerate() {
+    for file_path in &files {
         let file_str = file_path.to_string_lossy().into_owned();
         let src = match fs::read_to_string(file_path) {
             Ok(s) => s,
@@ -333,9 +352,19 @@ pub fn run_tests_configured(
             continue;
         }
         let ir = out.llvm_ir.unwrap_or_default();
-        let bin = unique_test_bin(file_idx);
-        if let Err(msg) = context.build(&ir, &bin, opt_level) {
-            let _ = fs::remove_file(&bin);
+        let bin = match crate::lml::reserve_temp_binary("minst_test_bin") {
+            Ok(path) => TestBinGuard(path),
+            Err(msg) => {
+                report.compile_errors.push(Diagnostic::error(
+                    "E302",
+                    &file_str,
+                    Span::new(1, 1, 0, 0),
+                    msg,
+                ));
+                continue;
+            }
+        };
+        if let Err(msg) = context.build(&ir, &bin.0, opt_level) {
             report.compile_errors.push(Diagnostic::error(
                 "E302",
                 &file_str,
@@ -348,7 +377,7 @@ pub fn run_tests_configured(
         for (test_idx, name, generated) in selected_indices {
             let test_name = compiled_names.get(test_idx).cloned().unwrap_or(name);
             let invocation = Invocation {
-                bin: &bin,
+                bin: &bin.0,
                 index: test_idx,
                 file: &file_str,
                 name: &test_name,
@@ -367,7 +396,7 @@ pub fn run_tests_configured(
             report.results.push(result);
         }
 
-        let _ = fs::remove_file(&bin);
+        drop(bin);
     }
 
     if (options.limits != TestLimits::default() || options.replay.is_some())
@@ -557,4 +586,28 @@ pub fn format_report_json(report: &TestRunReport) -> String {
     }
     out.push_str("]}");
     out
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_ms_files_skips_broken_symlinks_in_directory() {
+        let dir =
+            crate::output::create_temp_dir(&std::env::temp_dir(), "minst_broken_sym").unwrap();
+        let good = dir.join("ok.ms");
+        fs::write(&good, "fn main() {}\n").unwrap();
+        let broken = dir.join("dangling.ms");
+        std::os::unix::fs::symlink(dir.join("does_not_exist.ms"), &broken).unwrap();
+
+        let files = discover_ms_files(&dir).expect("directory scan must tolerate broken symlink");
+        assert_eq!(files, vec![good]);
+
+        // Explicitly passing the broken symlink as the root path still reports an error.
+        assert!(discover_ms_files(&broken).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

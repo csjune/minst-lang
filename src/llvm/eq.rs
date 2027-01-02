@@ -1,18 +1,121 @@
+use std::collections::HashSet;
+
 use crate::ast::BinaryOp;
 
 use super::LlvmCodegen;
 use super::types::*;
 
 impl<'a> LlvmCodegen<'a> {
+    pub(super) fn contains_float(&self, ty: &IrType) -> bool {
+        let mut visited = HashSet::new();
+        self.contains_float_rec(ty, &mut visited)
+    }
+
+    fn contains_float_rec(&self, ty: &IrType, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            IrType::Float(_) => true,
+            IrType::Unit | IrType::Bool | IrType::Char | IrType::Int(_) | IrType::Str => false,
+            IrType::List(inner) | IrType::Option(inner) => self.contains_float_rec(inner, visited),
+            IrType::Map(k, v) | IrType::Result(k, v) => {
+                self.contains_float_rec(k, visited) || self.contains_float_rec(v, visited)
+            }
+            IrType::Struct(name) => {
+                if !visited.insert(format!("S:{name}")) {
+                    return false;
+                }
+                self.struct_layouts.get(name).is_some_and(|l| {
+                    l.field_types
+                        .iter()
+                        .any(|(_, fty)| self.contains_float_rec(fty, visited))
+                })
+            }
+            IrType::Enum(name) => {
+                if !visited.insert(format!("E:{name}")) {
+                    return false;
+                }
+                self.enum_layouts.get(name).is_some_and(|el| {
+                    el.variants.values().any(|vl| {
+                        vl.field_types
+                            .iter()
+                            .any(|fty| self.contains_float_rec(fty, visited))
+                    })
+                })
+            }
+        }
+    }
+
     pub(super) fn request_eq(&mut self, ty: &IrType) -> String {
         let sym = format!("__minst_eq_{}", ty.mangle());
         if self.emitted_eqs.insert(sym.clone()) {
-            self.eq_queue.push_back((sym.clone(), ty.clone()));
+            self.eq_queue.push_back((sym.clone(), ty.clone(), false));
         }
         sym
     }
 
-    pub(super) fn emit_eq_fn(&mut self, sym: &str, ty: &IrType) {
+    pub(super) fn request_key_eq(&mut self, ty: &IrType) -> String {
+        if !self.contains_float(ty) {
+            return self.request_eq(ty);
+        }
+        let sym = format!("__minst_keq_{}", ty.mangle());
+        if self.emitted_eqs.insert(sym.clone()) {
+            self.eq_queue.push_back((sym.clone(), ty.clone(), true));
+        }
+        sym
+    }
+
+    /// Map-key equality: agrees with canonical float hashing (`-0.0 == +0.0`
+    /// and `NaN == NaN`) while leaving ordinary `==` strictly IEEE 754.
+    pub(super) fn emit_key_eq(
+        &mut self,
+        fb: &mut FnBuilder,
+        lv: String,
+        rv: String,
+        ty: &IrType,
+    ) -> String {
+        if !self.contains_float(ty) {
+            return self.emit_binary_op(fb, BinaryOp::Eq, lv, rv, ty).0;
+        }
+        match ty {
+            IrType::Float(k) => {
+                let lty = k.llvm_ty();
+                let oeq = fb.tmp();
+                let l_nan = fb.tmp();
+                let r_nan = fb.tmp();
+                let both_nan = fb.tmp();
+                let eq = fb.tmp();
+                fb.emit(format!("{oeq} = fcmp oeq {lty} {lv}, {rv}"));
+                fb.emit(format!("{l_nan} = fcmp uno {lty} {lv}, {lv}"));
+                fb.emit(format!("{r_nan} = fcmp uno {lty} {rv}, {rv}"));
+                fb.emit(format!("{both_nan} = and i1 {l_nan}, {r_nan}"));
+                fb.emit(format!("{eq} = or i1 {oeq}, {both_nan}"));
+                eq
+            }
+            _ => {
+                let helper = self.request_key_eq(ty);
+                let lty = ty.llvm_val_ty();
+                let eq = fb.tmp();
+                fb.emit(format!("{eq} = call i1 @{helper}({lty} {lv}, {lty} {rv})"));
+                eq
+            }
+        }
+    }
+
+    fn emit_eq_operand(
+        &mut self,
+        fb: &mut FnBuilder,
+        lv: String,
+        rv: String,
+        ty: &IrType,
+        key_mode: bool,
+    ) -> String {
+        if key_mode {
+            self.emit_key_eq(fb, lv, rv, ty)
+        } else {
+            self.emit_binary_op(fb, BinaryOp::Eq, lv, rv, ty).0
+        }
+    }
+
+    pub(super) fn emit_eq_fn(&mut self, sym: &str, ty: &IrType, key_mode: bool) {
         let lty = ty.llvm_val_ty();
         let mut fb = FnBuilder::new(IrType::Bool);
 
@@ -70,7 +173,7 @@ impl<'a> LlvmCodegen<'a> {
                 ));
                 fb.emit(format!("{} = load {}, ptr {}", va, elty, pa));
                 fb.emit(format!("{} = load {}, ptr {}", vb, elty, pb));
-                let (eeq, _) = self.emit_binary_op(&mut fb, BinaryOp::Eq, va, vb, elem_ty);
+                let eeq = self.emit_eq_operand(&mut fb, va, vb, elem_ty, key_mode);
                 fb.emit(format!(
                     "br i1 {}, label %{}, label %{}",
                     eeq, step_lbl, ret_false
@@ -177,7 +280,7 @@ impl<'a> LlvmCodegen<'a> {
                     opt_ty.llvm_val_ty(),
                     opt_vb
                 ));
-                let (veq, _) = self.emit_binary_op(&mut fb, BinaryOp::Eq, va, vb, v_ty);
+                let veq = self.emit_eq_operand(&mut fb, va, vb, v_ty, key_mode);
                 fb.emit(format!(
                     "br i1 {}, label %{}, label %{}",
                     veq, step_lbl, ret_false
@@ -226,7 +329,7 @@ impl<'a> LlvmCodegen<'a> {
                 let vb = fb.tmp();
                 fb.emit(format!("{} = extractvalue {} %a, 1", va, lty));
                 fb.emit(format!("{} = extractvalue {} %b, 1", vb, lty));
-                let (eq, _) = self.emit_binary_op(&mut fb, BinaryOp::Eq, va, vb, inner);
+                let eq = self.emit_eq_operand(&mut fb, va, vb, inner, key_mode);
                 fb.emit(format!("ret i1 {}", eq));
                 fb.terminated = true;
 
@@ -267,7 +370,7 @@ impl<'a> LlvmCodegen<'a> {
                 let ob = fb.tmp();
                 fb.emit(format!("{} = extractvalue {} %a, 1", oa, lty));
                 fb.emit(format!("{} = extractvalue {} %b, 1", ob, lty));
-                let (oeq, _) = self.emit_binary_op(&mut fb, BinaryOp::Eq, oa, ob, ok);
+                let oeq = self.emit_eq_operand(&mut fb, oa, ob, ok, key_mode);
                 fb.emit(format!("ret i1 {}", oeq));
                 fb.terminated = true;
 
@@ -276,7 +379,7 @@ impl<'a> LlvmCodegen<'a> {
                 let eb = fb.tmp();
                 fb.emit(format!("{} = extractvalue {} %a, 2", ea, lty));
                 fb.emit(format!("{} = extractvalue {} %b, 2", eb, lty));
-                let (eeq, _) = self.emit_binary_op(&mut fb, BinaryOp::Eq, ea, eb, err);
+                let eeq = self.emit_eq_operand(&mut fb, ea, eb, err, key_mode);
                 fb.emit(format!("ret i1 {}", eeq));
                 fb.terminated = true;
 
@@ -293,7 +396,7 @@ impl<'a> LlvmCodegen<'a> {
                         let fbv = fb.tmp();
                         fb.emit(format!("{} = extractvalue {} %a, {}", fa, lty, idx));
                         fb.emit(format!("{} = extractvalue {} %b, {}", fbv, lty, idx));
-                        let (feq, _) = self.emit_binary_op(&mut fb, BinaryOp::Eq, fa, fbv, fty);
+                        let feq = self.emit_eq_operand(&mut fb, fa, fbv, fty, key_mode);
                         let next_lbl = fb.label("eq.next");
                         fb.emit(format!(
                             "br i1 {}, label %{}, label %{}",
@@ -327,52 +430,75 @@ impl<'a> LlvmCodegen<'a> {
 
                 fb.start_block(&same_tag);
                 if let Some(el) = self.enum_layouts.get(ename).cloned() {
-                    for vname in &el.variant_order {
-                        if let Some(vl) = el.variants.get(vname) {
-                            let Some(slot_idx) = vl.tuple_slot else {
-                                continue;
-                            };
-                            let matched = fb.tmp();
-                            fb.emit(format!("{} = icmp eq i32 {}, {}", matched, ta, vl.tag));
-                            let hit_lbl = fb.label("eq.var");
-                            let next_lbl = fb.label("eq.next");
-                            fb.emit(format!(
-                                "br i1 {}, label %{}, label %{}",
-                                matched, hit_lbl, next_lbl
-                            ));
-
-                            fb.start_block(&hit_lbl);
-                            let inner_tys: Vec<String> =
-                                vl.field_types.iter().map(IrType::llvm_val_ty).collect();
-                            let tup_lty = format!("{{ {} }}", inner_tys.join(", "));
-                            let tupa = fb.tmp();
-                            let tupb = fb.tmp();
-                            fb.emit(format!("{} = extractvalue {} %a, {}", tupa, lty, slot_idx));
-                            fb.emit(format!("{} = extractvalue {} %b, {}", tupb, lty, slot_idx));
-                            for (fi, fty) in vl.field_types.iter().enumerate() {
-                                let fa = fb.tmp();
-                                let fbv = fb.tmp();
-                                fb.emit(format!(
-                                    "{} = extractvalue {} {}, {}",
-                                    fa, tup_lty, tupa, fi
-                                ));
-                                fb.emit(format!(
-                                    "{} = extractvalue {} {}, {}",
-                                    fbv, tup_lty, tupb, fi
-                                ));
-                                let (feq, _) =
-                                    self.emit_binary_op(&mut fb, BinaryOp::Eq, fa, fbv, fty);
-                                let fnext = fb.label("eq.fnext");
+                    let has_any_payload = el.variants.values().any(EnumVariantLayout::has_payload);
+                    if has_any_payload {
+                        let a_slot = fb.alloca("eq_ea", &lty);
+                        let b_slot = fb.alloca("eq_eb", &lty);
+                        fb.emit(format!("store {} %a, ptr {}", lty, a_slot));
+                        fb.emit(format!("store {} %b, ptr {}", lty, b_slot));
+                        let pay_a = fb.tmp();
+                        let pay_b = fb.tmp();
+                        fb.emit(format!(
+                            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                            pay_a, lty, a_slot
+                        ));
+                        fb.emit(format!(
+                            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                            pay_b, lty, b_slot
+                        ));
+                        for vname in &el.variant_order {
+                            if let Some(vl) = el.variants.get(vname)
+                                && vl.has_payload()
+                            {
+                                let matched = fb.tmp();
+                                fb.emit(format!("{} = icmp eq i32 {}, {}", matched, ta, vl.tag));
+                                let hit_lbl = fb.label("eq.var");
+                                let next_lbl = fb.label("eq.next");
                                 fb.emit(format!(
                                     "br i1 {}, label %{}, label %{}",
-                                    feq, fnext, ret_false
+                                    matched, hit_lbl, next_lbl
                                 ));
-                                fb.start_block(&fnext);
-                            }
-                            fb.emit("ret i1 true".to_string());
-                            fb.terminated = true;
 
-                            fb.start_block(&next_lbl);
+                                fb.start_block(&hit_lbl);
+                                let tup_lty = vl.payload_llvm_ty();
+                                for (fi, fty) in vl.field_types.iter().enumerate() {
+                                    let fpa = fb.tmp();
+                                    let fpb = fb.tmp();
+                                    let fa = fb.tmp();
+                                    let fbv = fb.tmp();
+                                    fb.emit(format!(
+                                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                                        fpa, tup_lty, pay_a, fi
+                                    ));
+                                    fb.emit(format!(
+                                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                                        fpb, tup_lty, pay_b, fi
+                                    ));
+                                    fb.emit(format!(
+                                        "{} = load {}, ptr {}",
+                                        fa,
+                                        fty.llvm_val_ty(),
+                                        fpa
+                                    ));
+                                    fb.emit(format!(
+                                        "{} = load {}, ptr {}",
+                                        fbv,
+                                        fty.llvm_val_ty(),
+                                        fpb
+                                    ));
+                                    let feq = self.emit_eq_operand(&mut fb, fa, fbv, fty, key_mode);
+                                    let fnext = fb.label("eq.fnext");
+                                    fb.emit(format!(
+                                        "br i1 {}, label %{}, label %{}",
+                                        feq, fnext, ret_false
+                                    ));
+                                    fb.start_block(&fnext);
+                                }
+                                fb.emit("ret i1 true".to_string());
+                                fb.terminated = true;
+
+                                fb.start_block(&next_lbl);
+                            }
                         }
                     }
                 }

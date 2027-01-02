@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntKind {
@@ -172,8 +173,18 @@ pub(super) struct StructLayout {
 #[derive(Debug, Clone)]
 pub(super) struct EnumVariantLayout {
     pub(super) tag: i32,
-    pub(super) tuple_slot: Option<usize>, // index in %enum.Name struct (1..), None if unit variant
     pub(super) field_types: Vec<IrType>,
+}
+
+impl EnumVariantLayout {
+    pub(super) fn has_payload(&self) -> bool {
+        !self.field_types.is_empty()
+    }
+
+    pub(super) fn payload_llvm_ty(&self) -> String {
+        let inner: Vec<String> = self.field_types.iter().map(IrType::llvm_val_ty).collect();
+        format!("{{ {} }}", inner.join(", "))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -237,14 +248,21 @@ pub(super) struct LambdaReturnTarget {
     pub(super) scope_depth: usize,
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum ScopeOwned {
+    Slot(String, IrType, Option<String>),
+    ByteBuf(String),
+}
+
 pub(super) struct FnBuilder {
     pub(super) ret_ty: IrType,
     pub(super) subst: HashMap<String, IrType>,
     pub(super) borrowed_params: HashSet<String>,
-    pub(super) allocas: Vec<String>,
-    pub(super) body: Vec<String>,
+    pub(super) allocas: String,
+    pub(super) body: String,
+    pub(super) current_block: String,
     pub(super) scopes: Vec<HashMap<String, VarSlot>>,
-    pub(super) scope_owned: Vec<Vec<(String, IrType, Option<String>)>>,
+    pub(super) scope_owned: Vec<Vec<ScopeOwned>>,
     pub(super) loops: Vec<LoopLabels>,
     pub(super) lambda_returns: Vec<LambdaReturnTarget>,
     pub(super) next_tmp: usize,
@@ -258,8 +276,9 @@ impl FnBuilder {
             ret_ty,
             subst: HashMap::new(),
             borrowed_params: HashSet::new(),
-            allocas: Vec::new(),
-            body: Vec::new(),
+            allocas: String::with_capacity(256),
+            body: String::with_capacity(1024),
+            current_block: "entry".to_string(),
             scopes: Vec::new(),
             scope_owned: Vec::new(),
             loops: Vec::new(),
@@ -286,13 +305,15 @@ impl FnBuilder {
         let id = self.next_tmp;
         self.next_tmp += 1;
         let reg = format!("%v_{}_{}", hint, id);
-        self.allocas.push(format!("{} = alloca {}", reg, llvm_ty));
+        let _ = writeln!(self.allocas, "  {} = alloca {}", reg, llvm_ty);
         reg
     }
 
     pub(super) fn emit(&mut self, line: String) {
         if !self.terminated {
-            self.body.push(line);
+            self.body.push_str("  ");
+            self.body.push_str(&line);
+            self.body.push('\n');
         }
     }
 
@@ -319,7 +340,9 @@ impl FnBuilder {
     }
 
     pub(super) fn start_block(&mut self, label: &str) {
-        self.body.push(format!("{}:", label));
+        let _ = writeln!(self.body, "{}:", label);
+        self.current_block.clear();
+        self.current_block.push_str(label);
         self.terminated = false;
     }
 
@@ -351,7 +374,13 @@ impl FnBuilder {
         drop_flag: Option<String>,
     ) {
         if let Some(s) = self.scope_owned.last_mut() {
-            s.push((ptr, ty, drop_flag));
+            s.push(ScopeOwned::Slot(ptr, ty, drop_flag));
+        }
+    }
+
+    pub(super) fn register_owned_buf(&mut self, ptr: String) {
+        if let Some(s) = self.scope_owned.last_mut() {
+            s.push(ScopeOwned::ByteBuf(ptr));
         }
     }
 

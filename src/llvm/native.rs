@@ -65,11 +65,45 @@ impl LlvmCodegen<'_> {
                         .module_files
                         .get(&self.current_mod)
                         .map_or(self.file, String::as_str);
+                    let mod_dir = std::path::Path::new(file)
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    let entry_dir = std::path::Path::new(self.file)
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    let root = crate::checker::embed_confinement_root(mod_dir, Some(entry_dir));
+                    let escapes = match std::fs::canonicalize(&path) {
+                        Ok(target) => !target.starts_with(&root),
+                        Err(_) => {
+                            !crate::checker::resolve_existing_prefix(&path).starts_with(&root)
+                        }
+                    };
+                    if escapes {
+                        self.diagnostics.push(crate::diagnostic::Diagnostic::error(
+                            "E304",
+                            file,
+                            span,
+                            format!(
+                                "cannot embed '{}': path escapes module or project root directory",
+                                path.display()
+                            ),
+                        ));
+                        return ("0".into(), ty);
+                    }
                     let bytes = match std::fs::metadata(&path).and_then(|m| {
                         if !m.is_file() {
                             return Err(std::io::Error::other("expected a regular file"));
                         }
-                        std::fs::read(&path)
+                        if m.len() > crate::checker::MAX_EMBED_BYTES {
+                            return Err(std::io::Error::other("file exceeds 64 MiB embed limit"));
+                        }
+                        let data = std::fs::read(&path)?;
+                        if data.len() as u64 > crate::checker::MAX_EMBED_BYTES {
+                            return Err(std::io::Error::other("file exceeds 64 MiB embed limit"));
+                        }
+                        Ok(data)
                     }) {
                         Ok(bytes) => bytes,
                         Err(error) => {
@@ -195,5 +229,27 @@ impl LlvmCodegen<'_> {
             return "0".into();
         }
         temp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn embed_rejects_paths_escaping_module_directory() {
+        let out = crate::compile_to_llvm_ir(
+            "sub/app.ms",
+            r#"use std.native as mem
+fn main() {
+    let _ = mem.embed("../../etc/passwd", 1)
+}"#,
+        );
+        assert!(out.llvm_ir.is_none());
+        assert!(
+            out.diagnostics.iter().any(
+                |d| matches!(d.code.as_str(), "E207" | "E304") && d.message.contains("escapes")
+            ),
+            "{:?}",
+            out.diagnostics
+        );
     }
 }

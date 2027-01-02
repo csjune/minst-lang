@@ -109,7 +109,7 @@ When both readings fit the syntax and every type argument also names an in-scope
 | `char` | `i32` | Unicode scalar value (encoded as 1–4 byte UTF-8 on formatting) |
 | `str` | `%MinstStr = { ptr, i64, i64 }` | Zig-style `[:0]const u8` UTF-8 string (`ptr`, `len`, `cap`; `ptr[len] == 0` NUL sentinel; `cap == 0` static literal, `cap > 0` RAII heap-owned) |
 | `[T]` | `%MinstList = { ptr, i64, i64 }` | Bounds-checked dynamic list (`@__minst_alloc` / `@__minst_realloc`), deterministically dropped at scope exit |
-| `Map<K, V>` | `%MinstMap` (IndexMap hash table) | O(1) MurmurHash64A/splitmix64 open-addressing hash table preserving insertion order, order-independent structural `==`/`!=`, deterministic RAII Drop |
+| `Map<K, V>` | `%MinstMap` (IndexMap hash table) | O(1) MurmurHash64A/splitmix64 open-addressing hash table preserving insertion order, order-independent structural `==`/`!=`, deterministic RAII Drop; `f32`/`f64` keys canonicalize `-0.0` to `+0.0` and treat all `NaN` values as one key (regular `==` keeps IEEE `NaN != NaN`) |
 | `T?` | `{ i8, T }` | Tagged optional (`0 = none`, `1 = some`, structural `==` / `!=`) |
 | `Result<T, E>` | `{ i8, T, E }` | Tagged result (`0 = ok`, `1 = err`, structural `==` / `!=`) |
 | `type Foo<T> { ... }` | `%type.Foo = { fields... }` | Value struct (monomorphized generics, universal `==`/`!=`, RAII Drop, formatting) |
@@ -275,7 +275,7 @@ Writes, moves and reallocation of a collection while it is being traversed by a 
 - **Module loader diagnostics**: circular imports produce `E218`; missing modules produce `E219`.
 - External calls follow ordinary argument evaluation and ownership rules, including `take` and early returns. Read-only arguments are valid for the call. Mutable arguments use pointers. The external implementation owns each transferred value after entry.
 - External declarations of a shared LLVM symbol must agree on ABI and argument modes, even for unused declarations. Conflicts fail with `E304` during IR generation. An unused declaration alone adds no link dependency. The runtime reserves the external names `minst_main` and `__minst_*` (`E200`), except for the diagnostic hook `extern fn __minst_live_alloc_count() -> i64`.
-- Embedded NUL is valid in strings and file contents. Paths, environment keys, endpoint names and HTTP request strings that cross a C-string boundary must satisfy `str.is_c_string`. Invalid names yield `err`, `none`, `false` or an empty path according to the API. A component returned by `path.basename` or `path.stem` retains all its bytes, including long UTF-8 names.
+- Embedded NUL is valid in strings and file contents. Paths, environment keys, endpoint names and HTTP request strings that cross a C-string boundary must satisfy `str.is_c_string`. Invalid names yield `err`, `none`, `false` or an empty path according to the API. A component returned by `path.basename` or `path.stem` retains all its bytes, including long UTF-8 names. `path.stem` preserves dotfiles without a further extension (such as `.bashrc`), `.`, and `..`.
 - **Buffer safety**: [Native buffer and handle contracts](ffi-safety.md) specify ownership and callback lifetimes. Required allocation failure or size overflow stops execution with status 71.
 - **Zero-CRT LLVM FFI**: `extern fn lml_sin(x: f64) -> f64` declares an external LLVM IR symbol linked directly against `lml-std` or custom `.ll` units with zero C header or libc dependency.
 - **Entrypoint & Tests**: `fn main()` (exits 0) or `fn main() -> Result<(), str>` (returns `ok(())` to exit 0, or `err(msg)` to write `error: <msg>\n` to stderr via `@lml_stderr_write` and exit 1); `test "name" [(parameters)] [-> Result<(), str>] { ... }` defines built-in unit tests ignored by normal builds and executed in isolated subprocesses by `minst test`. The root `main` is parameterless and nongeneric. A test may declare named read-only integer and boolean parameters to generate inputs. Direct calls to `main()` return its declared value, including from tests. Only the program entry point converts the result to an exit status.
@@ -316,7 +316,7 @@ All 23 module sources are embedded in the compiler (`std/*.ms`). An explicit `us
 
 | Module | Tier / Layer | Key Functions & Types (data-first for `\|>`) |
 | --- | --- | --- |
-| `std.str` | Tier 1 · Pure `.ms` + `lml/core` | `byte_at`, `slice`, `to_bytes`, `from_bytes`, `trim`, `trim_start`, `trim_end`, `starts_with`, `ends_with`, `index_of`, `split`, `lines`, `join`, `replace`, `repeat`, `to_ascii_upper`, `to_ascii_lower`, `utf8_byte_sequence_length`, `is_c_string`, `is_valid_utf8`, `char_count`, `chars`, `from_chars` |
+| `std.str` | Tier 1 · Pure `.ms` + `lml/core` | `byte_at`, `slice`, `to_bytes`, `from_bytes`, `trim`, `trim_start`, `trim_end`, `starts_with`, `ends_with`, `index_of`, `split`, `lines`, `join`, `replace`, `repeat`, `to_ascii_upper`, `to_ascii_lower`, `utf8_byte_sequence_length`, `is_c_string`, `is_valid_utf8`, `char_count`, `chars`, `push_utf8`, `from_chars` |
 | `std.list` | Tier 1 · Pure `.ms` generics | `first`, `last`, `slice`, `reverse`, `concat`, `zip`, `Pair`, `index_of`, `sort`, `min`, `max` |
 | `std.fs` | Tier 1 · `lml/fs` Zero-CRT | `exists`, `is_file`, `is_dir`, `read_text`, `write_text`, `append_text`, `list_dir`, `config_dir`, `create_dir_all`, `remove`, `rename` |
 | `std.path` | Tier 1 · `lml/fs` Zero-CRT | `join`, `dirname`, `basename`, `stem`, `is_absolute` |
@@ -350,13 +350,13 @@ All 23 module sources are embedded in the compiler (`std/*.ms`). An explicit `us
 
 `str.to_bytes` and `str.from_bytes` make independent copies. Private UTF-8 builders in `std.str` and `std.json` transfer their buffers into the result, growing them if the trailing NUL needs more room. JSON decoding copies unescaped spans between ASCII delimiters and validates Unicode escapes before appending scalars.
 
-`list.sort` returns a sorted copy, leaving the input unchanged. `list.min` and `list.max` copy only the selected value and return `none` on empty input.
+`list.sort` returns a sorted copy in deterministic O(n log n) worst-case time, leaving the input unchanged. `list.min` and `list.max` copy only the selected value and return `none` on empty input.
 
 An open writable `fs.File` accepts an empty byte list or string and returns `ok(0)` without advancing the cursor. A closed file still reports an error.
 
 `Rng.next_range(lo, hi)` is half-open across all `i64` bounds (`hi <= lo` returns `lo`).
 
-`http.parse_url` requires a nonempty host without ASCII space or control bytes. Brackets must enclose a nonempty literal. An explicit port uses decimal digits only and must be in `1..=65535`. The parser keeps the query in the request target even without a path, defaults the path to `/`, and excludes URL fragments. An HTTP request converts all required text before dispatch. A failed native allocation exits with status 71. Only empty headers may be omitted.
+`http.parse_url` requires a nonempty host without ASCII spaces, control bytes, `@` userinfo, or disallowed host characters. Brackets must enclose a nonempty literal. An explicit port uses decimal digits only and must be in `1..=65535`. The parser keeps the query in the request target even without a path, defaults the path to `/`, excludes URL fragments, and rejects targets containing ASCII spaces or control bytes (`<= 32` or `127`). `http.post` rejects `content_type` values containing control bytes (`< 32` or `127`). An HTTP request converts all required text before dispatch. A failed native allocation exits with status 71. Only empty headers may be omitted.
 
 The LLVM 23 backend preserves the ordinary optional ABI for `[i16?]` and `[u16?]` but stores the tag and payload separately via typed field addresses for literals, pushes and assignments. This avoids a vectorizer failure with adjacent padded aggregates without changing the target's optimization settings.
 
@@ -402,7 +402,7 @@ These are replacements, not additional aliases. Use the new names in callbacks a
 - Migration: replace built-in `x.len()` and `str.byte_len(x)` with `len(x)`. Replace `x.is_empty()`, `str.is_empty(x)` and `list.is_empty(x)` with `is_empty(x)`. User-defined methods keep their declared names and receiver modes.
 - Lists support `.push(value)`, `.pop() -> T?` and `.clear()`. Pop transfers ownership of the last item to `some(item)` in O(1), or returns `none` when empty. It does not clone the element or shrink capacity.
 - `get(xs, index)` and `get(map, key)` borrow the collection, returning an independent optional value or `none`. List indices use `usize`; the map key type must match. Use iteration for move-only elements. `xs[i]` remains a trapping index.
-- `Map<K, V>` supports `.insert(k, v)`, `.remove(k)`, `.keys()`, `.values()` and `.clear()`.
+- `Map<K, V>` supports `.insert(k, v)`, `.remove(k)`, `.keys()`, `.values()` and `.clear()`. For `Map<f32, V>` and `Map<f64, V>`, keys canonicalize `-0.0` to `+0.0` and treat all `NaN` values as a single canonical key so lookup, overwrite and removal are consistent, while regular floating-point `==` preserves IEEE `NaN != NaN`.
 - Mutating methods require a mutable receiver. Clearing either collection drops its remaining live contents once, frees backing storage and leaves the collection empty and reusable. Clearing an empty collection is safe.
 
 Run `minst spec std` for the full compact signature list (`docs/std-spec.md`).

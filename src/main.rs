@@ -3,7 +3,6 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use minst::diagnostic::{
     Diagnostic, Span, format_diagnostics_json, format_diagnostics_text_with_sources,
@@ -255,6 +254,25 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
+    if cmd == "run"
+        && let Some(ref t) = target
+        && !minst::lml::target_matches_host(t)
+    {
+        return emit_diagnostics(
+            &[Diagnostic::error(
+                "E302",
+                &file_path,
+                Span::new(1, 1, 0, 0),
+                format!(
+                    "cannot execute non-host target `{t}` with `minst run` (host is `{}-{}`; use `minst build --target {t}` instead)",
+                    env::consts::OS,
+                    env::consts::ARCH
+                ),
+            )],
+            format,
+        );
+    }
+
     let opt_level: &str = if let Some(o) = explicit_opt {
         o
     } else if cmd == "build" {
@@ -379,7 +397,20 @@ fn main() -> ExitCode {
             }
         }
         "run" => {
-            let tmp = unique_temp_path("minst_bin");
+            let tmp = match minst::lml::reserve_temp_binary("minst_bin") {
+                Ok(path) => path,
+                Err(msg) => {
+                    return emit_diagnostics(
+                        &[Diagnostic::error(
+                            "E302",
+                            &file_path,
+                            Span::new(1, 1, 0, 0),
+                            msg,
+                        )],
+                        format,
+                    );
+                }
+            };
             if let Err(status) = build_binary(
                 &file_path,
                 compile_native(None),
@@ -445,21 +476,6 @@ fn emit_diagnostics(diags: &[Diagnostic], format: OutputFormat) -> ExitCode {
             status
         }
     }
-}
-
-fn unique_temp_path(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    env::temp_dir().join(format!(
-        "{}_{}_{}{}",
-        prefix,
-        pid,
-        nanos,
-        env::consts::EXE_SUFFIX
-    ))
 }
 
 fn build_binary(

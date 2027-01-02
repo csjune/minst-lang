@@ -355,30 +355,34 @@ pub fn chars(s: str) -> [char] {
     return out
 }
 
+pub fn push_utf8(mut bytes: [u8], cp_in: u32) {
+    var cp = cp_in
+    if (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF {
+        cp = 0xFFFD
+    }
+    if cp <= 0x7F {
+        bytes.push(cp as u8)
+    } else if cp <= 0x7FF {
+        bytes.push((0xC0 + (cp / 64)) as u8)
+        bytes.push((0x80 + (cp % 64)) as u8)
+    } else if cp <= 0xFFFF {
+        bytes.push((0xE0 + (cp / 4096)) as u8)
+        bytes.push((0x80 + ((cp / 64) % 64)) as u8)
+        bytes.push((0x80 + (cp % 64)) as u8)
+    } else {
+        bytes.push((0xF0 + (cp / 262144)) as u8)
+        bytes.push((0x80 + ((cp / 4096) % 64)) as u8)
+        bytes.push((0x80 + ((cp / 64) % 64)) as u8)
+        bytes.push((0x80 + (cp % 64)) as u8)
+    }
+}
+
 pub fn from_chars(cs: [char]) -> str {
     var bytes: [u8] = []
     let n = len(cs)
     var i: usize = 0
     while i < n {
-        var cp = cs[i] as u32
-        if (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF {
-            cp = 0xFFFD
-        }
-        if cp <= 0x7F {
-            bytes.push(cp as u8)
-        } else if cp <= 0x7FF {
-            bytes.push((0xC0 + (cp / 64)) as u8)
-            bytes.push((0x80 + (cp % 64)) as u8)
-        } else if cp <= 0xFFFF {
-            bytes.push((0xE0 + (cp / 4096)) as u8)
-            bytes.push((0x80 + ((cp / 64) % 64)) as u8)
-            bytes.push((0x80 + (cp % 64)) as u8)
-        } else {
-            bytes.push((0xF0 + (cp / 262144)) as u8)
-            bytes.push((0x80 + ((cp / 4096) % 64)) as u8)
-            bytes.push((0x80 + ((cp / 64) % 64)) as u8)
-            bytes.push((0x80 + (cp % 64)) as u8)
-        }
+        push_utf8(mut bytes, cs[i] as u32)
         i += 1
     }
     return __minst_finish_utf8(take bytes)

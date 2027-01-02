@@ -89,9 +89,8 @@ impl LlvmCodegen<'_> {
                 ef.params.iter().map(|p| p.mode).collect::<Vec<_>>(),
             )
         });
-        let collides = name.strip_prefix("minst_fn_").is_some_and(|n| {
-            self.mod_fn_decls
-                .contains_key(&(String::new(), n.to_owned()))
+        let collides = source.as_ref().is_some_and(|(module, _, _)| {
+            !module.starts_with("std.") && crate::checker::is_reserved_external_symbol(name)
         });
         let site = if collides {
             source.as_ref()

@@ -117,7 +117,7 @@ impl<'a> LlvmCodegen<'a> {
                 if target_ty == IrType::Unit {
                     return ("0".to_string(), IrType::Int(IntKind::Usize));
                 }
-                let layout = self.source_layout(&target_ty);
+                let layout = self.uninstrumented_layout(&target_ty);
                 let sz = self.emit_sizeof(fb, &layout);
                 return (sz, IrType::Int(IntKind::Usize));
             }
@@ -200,40 +200,38 @@ impl<'a> LlvmCodegen<'a> {
                 if args.is_empty() {
                     let empty = self.make_str_const(fb, "");
                     fb.emit(format!("call void {}(%MinstStr {})", sym, empty));
-                } else {
-                    let mut acc: Option<(String, bool)> = None;
-                    for a in args {
-                        let (s, s_owned) = self.display_piece(fb, &a.expr, acc.as_ref(), false);
-                        acc = Some(match acc {
-                            None => (s, s_owned),
-                            Some((prev, prev_owned)) => {
-                                let sp = self.make_str_const(fb, " ");
-                                let p1 = fb.tmp();
-                                fb.emit(format!(
-                                    "{} = call %MinstStr @__minst_str_concat(%MinstStr {}, %MinstStr {})",
-                                    p1, prev, sp
-                                ));
-                                if prev_owned {
-                                    self.emit_drop_val(fb, prev, &IrType::Str);
-                                }
-                                let p2 = fb.tmp();
-                                fb.emit(format!(
-                                    "{} = call %MinstStr @__minst_str_concat(%MinstStr {}, %MinstStr {})",
-                                    p2, p1, s
-                                ));
-                                self.emit_drop_val(fb, p1, &IrType::Str);
-                                if s_owned {
-                                    self.emit_drop_val(fb, s, &IrType::Str);
-                                }
-                                (p2, true)
-                            }
-                        });
-                    }
-                    let (final_s, final_owned) = acc.unwrap();
+                } else if args.len() == 1 {
+                    let (final_s, final_owned) = self.display_piece(fb, &args[0].expr, None, false);
                     fb.emit(format!("call void {}(%MinstStr {})", sym, final_s));
                     if final_owned {
                         self.emit_drop_val(fb, final_s, &IrType::Str);
                     }
+                } else {
+                    fb.push_scope();
+                    let buf = fb.alloca("print_buf", "%struct.LmlByteBuf");
+                    fb.emit(format!("call void @lml_buf_init(ptr {})", buf));
+                    fb.register_owned_buf(buf.clone());
+                    let (sp_sym, _) = self.intern_string(" ");
+                    for (i, a) in args.iter().enumerate() {
+                        if fb.terminated {
+                            break;
+                        }
+                        if i > 0 {
+                            fb.emit(format!(
+                                "call void @__minst_buf_push_slice(ptr {}, ptr {}, i64 1)",
+                                buf, sp_sym
+                            ));
+                        }
+                        self.emit_append_expr_to_buf(fb, &buf, &a.expr);
+                    }
+                    fb.pop_scope();
+                    let final_s = fb.tmp();
+                    fb.emit(format!(
+                        "{} = call %MinstStr @__minst_buf_to_str(ptr {})",
+                        final_s, buf
+                    ));
+                    fb.emit(format!("call void {}(%MinstStr {})", sym, final_s));
+                    self.emit_drop_val(fb, final_s, &IrType::Str);
                 }
                 return ("0".to_string(), IrType::Unit);
             }
@@ -630,7 +628,6 @@ impl<'a> LlvmCodegen<'a> {
             }
         }
 
-        let _ = self.symbols;
         self.error("E306", span, "unsupported or unresolved function call");
         ("0".to_string(), IrType::Unit)
     }
@@ -668,40 +665,51 @@ impl<'a> LlvmCodegen<'a> {
             return None;
         }
         let elty = format!("%enum.{}", actual_key);
-        let r0 = fb.tmp();
-        fb.emit(format!(
-            "{} = insertvalue {} zeroinitializer, i32 {}, 0",
-            r0, elty, vl.tag
-        ));
-        if let Some(slot_idx) = vl.tuple_slot {
-            let inner_tys: Vec<String> = vl.field_types.iter().map(IrType::llvm_val_ty).collect();
-            let tup_lty = format!("{{ {} }}", inner_tys.join(", "));
-            let mut tup = "zeroinitializer".to_string();
-            for (i, (arg, fty)) in args.iter().zip(vl.field_types.iter()).enumerate() {
-                let (av, at) = self.emit_expr(fb, &arg.expr, Some(fty));
-                let av = self.coerce_value(fb, av, &at, fty);
-                let av = self.emit_owned_value(fb, &arg.expr, av, fty);
-                self.protect_pending(fb, &av, fty);
-                let next = fb.tmp();
-                fb.emit(format!(
-                    "{} = insertvalue {} {}, {} {}, {}",
-                    next,
-                    tup_lty,
-                    tup,
-                    fty.llvm_val_ty(),
-                    av,
-                    i
-                ));
-                tup = next;
-            }
-            let r1 = fb.tmp();
+        if !vl.has_payload() {
+            let r0 = fb.tmp();
             fb.emit(format!(
-                "{} = insertvalue {} {}, {} {}, {}",
-                r1, elty, r0, tup_lty, tup, slot_idx
+                "{} = insertvalue {} zeroinitializer, i32 {}, 0",
+                r0, elty, vl.tag
             ));
-            return Some((r1, IrType::Enum(actual_key.to_string())));
+            return Some((r0, IrType::Enum(actual_key.to_string())));
         }
-        Some((r0, IrType::Enum(actual_key.to_string())))
+        let mut field_vals = Vec::with_capacity(args.len());
+        for (arg, fty) in args.iter().zip(vl.field_types.iter()) {
+            let (av, at) = self.emit_expr(fb, &arg.expr, Some(fty));
+            let av = self.coerce_value(fb, av, &at, fty);
+            let av = self.emit_owned_value(fb, &arg.expr, av, fty);
+            self.protect_pending(fb, &av, fty);
+            field_vals.push(av);
+        }
+        let slot = fb.alloca("enum_ctor", &elty);
+        fb.emit(format!("store {} zeroinitializer, ptr {}", elty, slot));
+        let tag_ptr = fb.tmp();
+        fb.emit(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 0",
+            tag_ptr, elty, slot
+        ));
+        fb.emit(format!("store i32 {}, ptr {}", vl.tag, tag_ptr));
+        let pay_ptr = fb.tmp();
+        fb.emit(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+            pay_ptr, elty, slot
+        ));
+        let tup_lty = vl.payload_llvm_ty();
+        for (i, (av, fty)) in field_vals
+            .into_iter()
+            .zip(vl.field_types.iter())
+            .enumerate()
+        {
+            let fp = fb.tmp();
+            fb.emit(format!(
+                "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                fp, tup_lty, pay_ptr, i
+            ));
+            fb.store_value(fty, &av, &fp);
+        }
+        let res = fb.tmp();
+        fb.emit(format!("{} = load {}, ptr {}", res, elty, slot));
+        Some((res, IrType::Enum(actual_key.to_string())))
     }
 
     pub(super) fn emit_unit_result_from_cond(

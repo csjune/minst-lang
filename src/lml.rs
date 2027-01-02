@@ -1,13 +1,18 @@
-use crate::json::{JsonVal, parse_json};
-use crate::output::{StagedOutput, output_parent, replace_output, reserve_output};
+use crate::json::{JsonVal, parse_json, parse_json_result};
+use crate::output::{
+    StagedOutput, output_parent, replace_output, reserve_output, reserve_temp_path, write_temp_file,
+};
+use std::collections::{HashSet, VecDeque};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DEFAULT_CACHE: &str = "minst_lml_workspace_v2";
+const DEFAULT_CACHE: &str = "lml_workspace_v2";
+const HTTP_CACHE: &str = "lml_workspace_http_v2";
 
 pub const ENTRY_LINUX_X64_LL: &str = r#"; minst Zero-CRT entry point for linux-x86_64
 declare void @lml_linux_save_startup(i64, ptr, ptr)
@@ -17,6 +22,7 @@ declare void @lml_exit(i32)
 module asm ".text"
 module asm ".globl _start"
 module asm "_start:"
+module asm "  xorq %rbp, %rbp"
 module asm "  movq (%rsp), %rdi"
 module asm "  leaq 8(%rsp), %rsi"
 module asm "  leaq 16(%rsp,%rdi,8), %rdx"
@@ -161,6 +167,8 @@ sw_step:
   br label %skip_ws
 read_tok:
   call void @lml_buf_init(ptr %tok)
+  %cur_argc = load i32, ptr %argc_slot, align 4
+  %not_argv0 = icmp ne i32 %cur_argc, 0
   br label %tloop
 tloop:
   %j = phi i32 [ %p, %read_tok ], [ %j_n, %tstep ]
@@ -172,7 +180,8 @@ trd:
   %jp = getelementptr i8, ptr %u8, i64 %j64
   %jc = load i8, ptr %jp, align 1
   %is_bs = icmp eq i8 %jc, 92
-  br i1 %is_bs, label %cnt_bs, label %chk_q
+  %do_bs = and i1 %is_bs, %not_argv0
+  br i1 %do_bs, label %cnt_bs, label %chk_q
 cnt_bs:
   %bj = phi i32 [ %j, %trd ], [ %bj1, %cnt_bs_step ]
   %beof = icmp sge i32 %bj, %len
@@ -222,7 +231,8 @@ handle_quote:
   %qnext = add i32 %qpos, 1
   %in_q_now = icmp ne i32 %inq, 0
   %has_qnext = icmp slt i32 %qnext, %len
-  %chk_dbl = and i1 %in_q_now, %has_qnext
+  %chk_dbl0 = and i1 %in_q_now, %has_qnext
+  %chk_dbl = and i1 %chk_dbl0, %not_argv0
   br i1 %chk_dbl, label %chk_dbl_rd, label %tog_q
 chk_dbl_rd:
   %qn64 = zext i32 %qnext to i64
@@ -332,6 +342,205 @@ pub fn target_is_windows(target: Option<&str>) -> bool {
     }
 }
 
+fn canonical_os(s: &str) -> Option<&'static str> {
+    match s {
+        "linux" => Some("linux"),
+        "windows" | "win" => Some("windows"),
+        "macos" | "darwin" => Some("macos"),
+        _ => None,
+    }
+}
+
+fn canonical_arch(s: &str) -> Option<&'static str> {
+    match s {
+        "x86_64" | "x64" | "amd64" => Some("x86_64"),
+        "aarch64" | "arm64" => Some("aarch64"),
+        _ => None,
+    }
+}
+
+/// Returns whether a `--target` tag or triple targets the current host OS and architecture.
+pub fn target_matches_host(target: &str) -> bool {
+    target_matches_platform(target, env::consts::OS, env::consts::ARCH)
+}
+
+fn target_matches_platform(target: &str, host_os: &str, host_arch: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('-').collect();
+    if parts.len() == 2
+        && let (Some(os), Some(arch)) = (canonical_os(parts[0]), canonical_arch(parts[1]))
+    {
+        return os == host_os && arch == host_arch;
+    }
+    if parts.len() >= 3
+        && let Some(arch) = canonical_arch(parts[0])
+    {
+        let os_part = parts[2];
+        let os = if os_part.starts_with("linux") {
+            Some("linux")
+        } else if os_part.starts_with("windows") || os_part.starts_with("win32") {
+            Some("windows")
+        } else if os_part.starts_with("darwin") || os_part.starts_with("macos") {
+            Some("macos")
+        } else {
+            None
+        };
+        if let Some(os) = os {
+            return os == host_os && arch == host_arch;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid` has no preconditions and cannot fail.
+    unsafe { geteuid() }
+}
+
+fn resolve_cache_root_from(
+    xdg_cache: Option<OsString>,
+    local_app_data: Option<PathBuf>,
+    home: Option<PathBuf>,
+    temp_dir: PathBuf,
+    uid: Option<u32>,
+) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let _ = local_app_data;
+        if let Some(xdg) = xdg_cache {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() && p.is_absolute() {
+                return p.join("minst");
+            }
+        }
+        if let Some(home) = home {
+            return home.join(".cache").join("minst");
+        }
+        temp_dir.join(format!("minst-uid-{}", uid.unwrap_or(0)))
+    }
+    #[cfg(windows)]
+    {
+        let _ = (xdg_cache, uid);
+        if let Some(local) = local_app_data {
+            return local.join("minst");
+        }
+        if let Some(home) = home {
+            return home.join(".cache").join("minst");
+        }
+        temp_dir.join("minst-cache")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (xdg_cache, local_app_data, home, uid);
+        temp_dir.join("minst-cache")
+    }
+}
+
+fn select_cache_root() -> PathBuf {
+    #[cfg(unix)]
+    let uid = Some(current_euid());
+    #[cfg(not(unix))]
+    let uid = None;
+    resolve_cache_root_from(
+        env::var_os("XDG_CACHE_HOME"),
+        env_path("LOCALAPPDATA"),
+        user_home_dir(),
+        env::temp_dir(),
+        uid,
+    )
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create cache parent `{}`: {e}", parent.display()))?;
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to create private cache directory `{}`: {e}",
+                dir.display()
+            ));
+        }
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| {
+        format!(
+            "failed to inspect private cache directory `{}`: {e}",
+            dir.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "refusing to use unsafe cache path `{}`: expected a real directory",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let expected_uid = current_euid();
+        if meta.uid() != expected_uid {
+            return Err(format!(
+                "refusing to use cache directory `{}` owned by uid {} (expected {})",
+                dir.display(),
+                meta.uid(),
+                expected_uid
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "refusing to use cache directory `{}` with unsafe permissions {:04o} (must not be group/world accessible)",
+                dir.display(),
+                mode
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn private_cache_subdir(name: &str) -> Result<PathBuf, String> {
+    let root = select_cache_root();
+    ensure_private_dir(&root)?;
+    let sub = root.join(name);
+    ensure_private_dir(&sub)?;
+    Ok(sub)
+}
+
+/// Reserve a collision-free temporary binary path inside the verified user-private cache.
+pub fn reserve_temp_binary(prefix: &str) -> Result<PathBuf, String> {
+    let dir = private_cache_subdir("tmp")?;
+    reserve_temp_path(&dir, prefix, env::consts::EXE_SUFFIX).map_err(|e| {
+        format!(
+            "failed to reserve temporary executable in `{}`: {e}",
+            dir.display()
+        )
+    })
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 // Resolve paths before lml switches to a project or cache directory. Keep
 // symlink names intact, especially for LLVM drivers selected by argv[0].
 pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
@@ -346,8 +555,8 @@ fn exe_name(base: &str) -> String {
     format!("{}{}", base, env::consts::EXE_SUFFIX)
 }
 
-fn join_exe(dir: &Path, base: &str) -> PathBuf {
-    dir.join(exe_name(base))
+pub(crate) fn join_exe(dir: &Path, stem: &str) -> PathBuf {
+    dir.join(exe_name(stem))
 }
 
 fn push_ancestor_candidates(start: &Path, rels: &[&str], out: &mut Vec<PathBuf>) {
@@ -608,42 +817,52 @@ pub fn build_llvm_path(cache_dir: &Path) -> String {
         }
         if let Some(ver) = ver_opt {
             let shim_dir = cache_dir.join(format!("llvm-shim-v{}", ver));
-            let _ = fs::create_dir_all(&shim_dir);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::symlink;
-                for tool in [
-                    "clang",
-                    "lld",
-                    "ld.lld",
-                    "lld-link",
-                    "ld64.lld",
-                    "llvm-readobj",
-                    "llvm-link",
-                    "opt",
-                    "llvm-ar",
-                    "llvm-lib",
-                    "llvm-dlltool",
-                    "llvm-objdump",
-                ] {
-                    let lib_src = PathBuf::from(format!("/usr/lib/llvm-{}/bin/{}", ver, tool));
-                    let usr_src = PathBuf::from(format!("/usr/bin/{}-{}", tool, ver));
-                    let src = if lib_src.is_file() {
-                        Some(lib_src)
-                    } else if usr_src.is_file() {
-                        Some(usr_src)
-                    } else {
-                        None
-                    };
-                    if let Some(src_path) = src {
-                        let dst = shim_dir.join(tool);
-                        if !dst.exists() {
-                            let _ = symlink(&src_path, &dst);
+            if ensure_private_dir(&shim_dir).is_ok() {
+                let _lock = CrossProcessLock::acquire(&shim_dir);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::symlink;
+                    static SHIM_SEQ: AtomicUsize = AtomicUsize::new(0);
+                    for tool in [
+                        "clang",
+                        "lld",
+                        "ld.lld",
+                        "lld-link",
+                        "ld64.lld",
+                        "llvm-readobj",
+                        "llvm-link",
+                        "opt",
+                        "llvm-ar",
+                        "llvm-lib",
+                        "llvm-dlltool",
+                        "llvm-objdump",
+                    ] {
+                        let lib_src = PathBuf::from(format!("/usr/lib/llvm-{}/bin/{}", ver, tool));
+                        let usr_src = PathBuf::from(format!("/usr/bin/{}-{}", tool, ver));
+                        let src = if lib_src.is_file() {
+                            Some(lib_src)
+                        } else if usr_src.is_file() {
+                            Some(usr_src)
+                        } else {
+                            None
+                        };
+                        if let Some(src_path) = src {
+                            let dst = shim_dir.join(tool);
+                            if fs::read_link(&dst).ok().as_deref() != Some(src_path.as_path()) {
+                                let seq = SHIM_SEQ.fetch_add(1, Ordering::Relaxed);
+                                let tmp = shim_dir
+                                    .join(format!(".{tool}.{}.{seq}.tmp", std::process::id()));
+                                if symlink(&src_path, &tmp).is_ok()
+                                    && fs::rename(&tmp, &dst).is_err()
+                                {
+                                    let _ = fs::remove_file(&tmp);
+                                }
+                            }
                         }
                     }
                 }
+                parts.push(shim_dir);
             }
-            parts.push(shim_dir);
         }
     }
 
@@ -675,18 +894,17 @@ pub fn normalize_lml_opt(opt_level: &str) -> &'static str {
 pub fn lint_ir(ir: &str) -> Result<(), String> {
     let lml = find_lml()
         .ok_or_else(|| "lml CLI not found (set LML_BIN or put `lml` on PATH)".to_string())?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = env::temp_dir().join(format!("minst_lint_{}_{}.ll", std::process::id(), nanos));
-    fs::write(&tmp, ir).map_err(|e| format!("failed to write temp IR for lint: {}", e))?;
+    let tmp_dir = private_cache_subdir("tmp")?;
+    let tmp = TempFileGuard(
+        write_temp_file(&tmp_dir, "minst_lint", ".ll", ir.as_bytes())
+            .map_err(|e| format!("failed to write temp IR for lint: {}", e))?,
+    );
     let out = Command::new(&lml)
         .arg("lint")
-        .arg(&tmp)
+        .arg(&tmp.0)
         .output()
         .map_err(|e| format!("failed to execute `{}`: {}", lml.display(), e))?;
-    let _ = fs::remove_file(&tmp);
+    drop(tmp);
     if out.status.success() {
         Ok(())
     } else {
@@ -751,30 +969,130 @@ fn local_package_prefix(dir: &Path) -> String {
     prefix
 }
 
+fn local_package_path_prefix(dir: &Path) -> String {
+    let path = dir.to_string_lossy();
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    format!("path:{path}/")
+}
+
+fn rewrite_extension_manifest(
+    mut manifest: JsonVal,
+    std_prefix: &str,
+    queue: &mut VecDeque<String>,
+) -> JsonVal {
+    if let JsonVal::Obj(entries) = &mut manifest {
+        for (k, v) in entries.iter_mut() {
+            if k == "dependencies"
+                && let JsonVal::Obj(deps) = v
+            {
+                for (dep_name, dep_spec) in deps.iter_mut() {
+                    if let JsonVal::Str(spec) = dep_spec {
+                        if let Some(sub) = spec.strip_prefix("github:lml-pkg/lml-std@main#") {
+                            *spec = format!("{std_prefix}{sub}");
+                        } else if let Some(sub) = spec.strip_prefix("github:lml-pkg/lml-ext@main#")
+                        {
+                            let pkg = sub.to_string();
+                            queue.push_back(pkg.clone());
+                            *spec = format!("path:../{pkg}");
+                        } else if let Some(sub) = spec.strip_prefix("path:../")
+                            && dep_name.starts_with("lml-ext/")
+                        {
+                            queue.push_back(sub.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    manifest
+}
+
 // A local lml-std uses path: specs. lml rejects the same package when a
 // downstream extension also requests it from GitHub. Stage only the requested
 // extension packages under build/ with matching paths; never edit a checkout.
 fn stage_extensions(dir: &Path, std: Option<&Path>, extras: &[&str]) -> Result<(), String> {
     let Some(std) = std else { return Ok(()) };
-    for pkg in extras.iter().filter_map(|s| s.strip_prefix("lml-ext/")) {
-        let root = env_path("LML_EXT_DIR").unwrap_or_else(|| std.join("../lml-ext"));
-        let src = root.join(pkg);
-        let dst = dir.join("build/minst-ext").join(pkg);
-        let mut spec = fs::read_to_string(src.join("lml-pkg.json")).map_err(|e| {
+    let root = env_path("LML_EXT_DIR").unwrap_or_else(|| std.join("../lml-ext"));
+    stage_extensions_from(dir, std, &root, extras)
+}
+
+fn stage_extensions_from(
+    dir: &Path,
+    std: &Path,
+    root: &Path,
+    extras: &[&str],
+) -> Result<(), String> {
+    let ext_root = dir.join("build/minst-ext");
+    let std_prefix = local_package_path_prefix(std);
+    let mut queue: VecDeque<String> = extras
+        .iter()
+        .filter_map(|s| s.strip_prefix("lml-ext/"))
+        .map(str::to_owned)
+        .collect();
+    let mut staged = HashSet::new();
+
+    while let Some(pkg) = queue.pop_front() {
+        if pkg.is_empty()
+            || pkg.contains(['/', '\\'])
+            || pkg == "."
+            || pkg == ".."
+            || !staged.insert(pkg.clone())
+        {
+            continue;
+        }
+        let src = root.join(&pkg);
+        let dst = ext_root.join(&pkg);
+        let manifest_path = src.join("lml-pkg.json");
+        let raw_spec = fs::read_to_string(&manifest_path).map_err(|e| {
             format!(
                 "cannot read lml-ext/{pkg} at {}: {e}; set LML_EXT_DIR to the lml-ext checkout",
                 src.display()
             )
         })?;
-        spec = spec.replace("github:lml-pkg/lml-std@main#", &local_package_prefix(std));
+        let parsed = parse_json_result(&raw_spec)
+            .map_err(|e| format!("invalid JSON in `{}`: {e}", manifest_path.display()))?;
+        let spec = rewrite_extension_manifest(parsed, &std_prefix, &mut queue).to_json_string();
+        let mut current_ll = HashSet::new();
         for entry in fs::read_dir(&src).map_err(|e| e.to_string())? {
             let file = entry.map_err(|e| e.to_string())?;
             if file.path().extension().is_some_and(|ext| ext == "ll") {
+                let name = file.file_name();
                 let ir = fs::read_to_string(file.path()).map_err(|e| e.to_string())?;
-                write_if_changed(&dst.join(file.file_name()), &ir)?;
+                write_if_changed(&dst.join(&name), &ir)?;
+                current_ll.insert(name);
+            }
+        }
+        if let Ok(existing) = fs::read_dir(&dst) {
+            for entry in existing.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "ll")
+                    && !current_ll.contains(&entry.file_name())
+                {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
         write_if_changed(&dst.join("lml-pkg.json"), &spec)?;
+    }
+
+    if ext_root.is_dir()
+        && let Ok(entries) = fs::read_dir(&ext_root)
+    {
+        for entry in entries.flatten() {
+            let keep = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| staged.contains(name));
+            if !keep {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -922,7 +1240,8 @@ fn lint_and_build(
     opt: &str,
     target: Option<&str>,
 ) -> Result<(), String> {
-    let path = build_llvm_path(&env::temp_dir().join(DEFAULT_CACHE));
+    let shim_cache = private_cache_subdir("llvm-shims")?;
+    let path = build_llvm_path(&shim_cache);
     for action in ["lint", "build"] {
         let mut command = Command::new(lml);
         command.current_dir(dir).env("PATH", &path).arg(action);
@@ -1032,11 +1351,11 @@ pub fn build_binary_with_lml(
     })?;
 
     let extras = packages(ir);
-    let cache_dir = env::temp_dir().join(if extras.contains(&"lml/http") {
-        "minst_lml_workspace_http_v2"
+    let cache_dir = private_cache_subdir(if extras.contains(&"lml/http") {
+        HTTP_CACHE
     } else {
         DEFAULT_CACHE
-    });
+    })?;
     let _lock = CrossProcessLock::acquire(&cache_dir)?;
     fs::create_dir_all(cache_dir.join("src"))
         .map_err(|e| format!("failed to prepare lml cache dir: {}", e))?;
@@ -1188,8 +1507,67 @@ impl TestContext {
     }
 }
 
+struct TestModuleGuard {
+    app: PathBuf,
+    previous: Option<PathBuf>,
+    armed: bool,
+}
+
+impl TestModuleGuard {
+    fn restore_now(&mut self) -> Result<(), String> {
+        if !self.armed {
+            return Ok(());
+        }
+        self.armed = false;
+        match self.previous.take() {
+            Some(path) => fs::rename(&path, &self.app).map_err(|e| {
+                format!(
+                    "could not restore {} from {}: {e}",
+                    self.app.display(),
+                    path.display()
+                )
+            }),
+            None => match fs::remove_file(&self.app) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("could not remove {}: {e}", self.app.display()))
+                }
+                _ => Ok(()),
+            },
+        }
+    }
+}
+
+impl Drop for TestModuleGuard {
+    fn drop(&mut self) {
+        let _ = self.restore_now();
+    }
+}
+
+struct ManifestRestoreGuard {
+    path: PathBuf,
+    original: String,
+    armed: bool,
+}
+
+impl ManifestRestoreGuard {
+    fn restore_now(&mut self) -> Result<(), String> {
+        if !self.armed {
+            return Ok(());
+        }
+        self.armed = false;
+        replace_output(&self.path, |tmp| fs::write(tmp, &self.original))
+            .map_err(|e| format!("failed to restore lml.json: {e}"))
+    }
+}
+
+impl Drop for ManifestRestoreGuard {
+    fn drop(&mut self) {
+        let _ = self.restore_now();
+    }
+}
+
 // The project lock spans staging, linking, and restoration. A harness must
-// never survive a successful or failed test build as the application module.
+// never survive a successful, failed, or panicking test build as the application module.
 fn with_test_module(
     app: &Path,
     ir: &str,
@@ -1208,24 +1586,15 @@ fn with_test_module(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.to_string()),
     };
+    let mut guard = TestModuleGuard {
+        app: app.to_owned(),
+        previous,
+        armed: true,
+    };
     let result = replace_output(app, |tmp| fs::write(tmp, ir))
         .map_err(|e| format!("failed to stage test module: {e}"))
         .and_then(|()| link());
-    match previous {
-        Some(path) => fs::rename(&path, app).map_err(|e| {
-            format!(
-                "could not restore {} from {}: {e}",
-                app.display(),
-                path.display()
-            )
-        })?,
-        None => match fs::remove_file(app) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("could not remove {}: {e}", app.display()));
-            }
-            _ => {}
-        },
-    }
+    guard.restore_now()?;
     result
 }
 
@@ -1268,7 +1637,8 @@ fn build_project(
     let manifest = project_dir.join("lml.json");
     let current = fs::read_to_string(&manifest)
         .map_err(|e| format!("failed to read `{}`: {e}", manifest.display()))?;
-    let parsed = parse_json(&current).ok_or("invalid JSON in lml.json")?;
+    let parsed =
+        parse_json_result(&current).map_err(|e| format!("invalid JSON in lml.json: {e}"))?;
     if !matches!(parsed, JsonVal::Obj(_)) {
         return Err("expected a JSON object in lml.json".into());
     }
@@ -1280,7 +1650,7 @@ fn build_project(
             input.display()
         ));
     }
-    let mut restore_manifest = false;
+    let mut manifest_guard = None;
     if let Some(name) = parsed.get_str("name") {
         let dependencies = parsed.get("dependencies");
         let mut old: Vec<_> = OPTIONAL_PACKAGES
@@ -1308,7 +1678,13 @@ fn build_project(
                 let updated = render_manifest(name, std, "O2", &extras);
                 replace_output(&manifest, |tmp| fs::write(tmp, updated))
                     .map_err(|e| format!("failed to refresh lml.json: {e}"))?;
-                restore_manifest = test;
+                if test {
+                    manifest_guard = Some(ManifestRestoreGuard {
+                        path: manifest.clone(),
+                        original: current,
+                        armed: true,
+                    });
+                }
             }
         }
     }
@@ -1317,9 +1693,8 @@ fn build_project(
         let result = with_test_module(&app_ll, ir, || {
             build_and_publish(&lml, project_dir, bin_out, opt_level, target)
         });
-        if restore_manifest {
-            replace_output(&manifest, |tmp| fs::write(tmp, current))
-                .map_err(|e| format!("failed to restore lml.json: {e}"))?;
+        if let Some(mut guard) = manifest_guard {
+            guard.restore_now()?;
         }
         return result;
     }
@@ -1499,4 +1874,178 @@ test "greets project" {{
             .map_err(|e| format!("failed to initialize `{}`: {e}", path.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::create_temp_dir;
+
+    #[test]
+    fn cache_root_resolution_prefers_xdg_then_home_then_uid_temp() {
+        #[cfg(unix)]
+        {
+            let xdg = resolve_cache_root_from(
+                Some(OsString::from("/var/cache/custom")),
+                None,
+                Some(PathBuf::from("/home/alice")),
+                PathBuf::from("/tmp"),
+                Some(1000),
+            );
+            assert_eq!(xdg, PathBuf::from("/var/cache/custom/minst"));
+
+            // Relative XDG_CACHE_HOME is ignored per XDG spec
+            let rel_xdg = resolve_cache_root_from(
+                Some(OsString::from("relative/cache")),
+                None,
+                Some(PathBuf::from("/home/alice")),
+                PathBuf::from("/tmp"),
+                Some(1000),
+            );
+            assert_eq!(rel_xdg, PathBuf::from("/home/alice/.cache/minst"));
+
+            let uid_fallback =
+                resolve_cache_root_from(None, None, None, PathBuf::from("/tmp"), Some(4242));
+            assert_eq!(uid_fallback, PathBuf::from("/tmp/minst-uid-4242"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_rejects_symlinks_and_group_world_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = create_temp_dir(&env::temp_dir(), "minst_priv_dir").unwrap();
+        let ok_dir = base.join("good");
+        ensure_private_dir(&ok_dir).expect("should create 0o700 dir");
+        let mode = fs::symlink_metadata(&ok_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0);
+
+        // Group/world-accessible directory must be rejected
+        let loose = base.join("loose");
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_private_dir(&loose).is_err());
+
+        // Symlink must be rejected even if pointing to a 0o700 directory
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&ok_dir, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_module_and_manifest_guards_restore_on_panic() {
+        let dir = create_temp_dir(&env::temp_dir(), "minst_restore_guard").unwrap();
+        let app = dir.join("app.ll");
+        let manifest = dir.join("lml.json");
+        fs::write(&app, "; original app").unwrap();
+        fs::write(&manifest, r#"{"name":"orig"}"#).unwrap();
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _manifest_guard = ManifestRestoreGuard {
+                path: manifest.clone(),
+                original: r#"{"name":"orig"}"#.to_string(),
+                armed: true,
+            };
+            fs::write(&manifest, r#"{"name":"temp"}"#).unwrap();
+            let _ = with_test_module(&app, "; test harness", || -> Result<(), String> {
+                assert_eq!(fs::read_to_string(&app).unwrap(), "; test harness");
+                panic!("simulated linker panic");
+            });
+        });
+        assert!(panicked.is_err());
+        assert_eq!(fs::read_to_string(&app).unwrap(), "; original app");
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), r#"{"name":"orig"}"#);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_extensions_removes_stale_files_and_rewrites_dependencies_structurally() {
+        let root = create_temp_dir(&env::temp_dir(), "minst_stage_ext").unwrap();
+        let std_dir = root.join("lml-std");
+        let ext_src = root.join("lml-ext").join("hex");
+        let work_dir = root.join("work");
+        fs::create_dir_all(&std_dir).unwrap();
+        fs::create_dir_all(&ext_src).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        fs::write(ext_src.join("hex.ll"), "; hex current").unwrap();
+        fs::write(
+            ext_src.join("lml-pkg.json"),
+            r#"{
+  "name": "lml-ext/hex",
+  "description": "github:lml-pkg/lml-std@main#core stays intact in description",
+  "dependencies": {
+    "lml/core": "github:lml-pkg/lml-std@main#core"
+  }
+}"#,
+        )
+        .unwrap();
+
+        // Pre-populate stale .ll file inside hex and a stale unused extension dir
+        let stale_ll = work_dir.join("build/minst-ext/hex/old_stale.ll");
+        let stale_pkg = work_dir.join("build/minst-ext/obsolete/stale.ll");
+        fs::create_dir_all(stale_ll.parent().unwrap()).unwrap();
+        fs::create_dir_all(stale_pkg.parent().unwrap()).unwrap();
+        fs::write(&stale_ll, "; stale").unwrap();
+        fs::write(&stale_pkg, "; obsolete").unwrap();
+
+        stage_extensions_from(&work_dir, &std_dir, &root.join("lml-ext"), &["lml-ext/hex"])
+            .unwrap();
+
+        assert!(work_dir.join("build/minst-ext/hex/hex.ll").is_file());
+        assert!(!stale_ll.exists(), "stale .ll file must be removed");
+        assert!(
+            !work_dir.join("build/minst-ext/obsolete").exists(),
+            "stale package directory must be removed"
+        );
+        let staged_manifest =
+            fs::read_to_string(work_dir.join("build/minst-ext/hex/lml-pkg.json")).unwrap();
+        let parsed = parse_json(&staged_manifest).unwrap();
+        // Description was NOT mutated by raw string replacement
+        assert_eq!(
+            parsed.get_str("description"),
+            Some("github:lml-pkg/lml-std@main#core stays intact in description")
+        );
+        // Dependency WAS rewritten to path:...
+        let dep = parsed
+            .get("dependencies")
+            .and_then(|d| d.get_str("lml/core"))
+            .unwrap();
+        assert!(dep.starts_with("path:") && dep.ends_with("/core"), "{dep}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn entry_shims_and_host_target_matching() {
+        assert!(ENTRY_LINUX_X64_LL.contains("xorq %rbp, %rbp"));
+        assert!(ENTRY_WINDOWS_LL.contains("%not_argv0 = icmp ne i32 %cur_argc, 0"));
+        assert!(ENTRY_WINDOWS_LL.contains("%do_bs = and i1 %is_bs, %not_argv0"));
+
+        assert!(target_matches_platform("linux-x86_64", "linux", "x86_64"));
+        assert!(target_matches_platform("linux-x64", "linux", "x86_64"));
+        assert!(target_matches_platform(
+            "x86_64-unknown-linux-gnu",
+            "linux",
+            "x86_64"
+        ));
+        assert!(!target_matches_platform(
+            "windows-x86_64",
+            "linux",
+            "x86_64"
+        ));
+        assert!(!target_matches_platform("linux-aarch64", "linux", "x86_64"));
+        assert!(!target_matches_platform("macos-arm64", "linux", "x86_64"));
+        assert!(target_matches_platform("macos-arm64", "macos", "aarch64"));
+        assert!(target_matches_platform(
+            "aarch64-apple-darwin",
+            "macos",
+            "aarch64"
+        ));
+        assert!(target_matches_platform("windows-x64", "windows", "x86_64"));
+    }
 }

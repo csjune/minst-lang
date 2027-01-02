@@ -138,6 +138,84 @@ impl<'a> LlvmCodegen<'a> {
         piece
     }
 
+    pub(super) fn emit_append_expr_to_buf(&mut self, fb: &mut FnBuilder, buf: &str, expr: &Expr) {
+        fb.push_scope();
+        let mut owner = None;
+        let (v, ty) = self.observe_value(fb, expr, None, &mut owner);
+        fb.pop_scope();
+        if fb.terminated {
+            return;
+        }
+        match &ty {
+            IrType::Str => {
+                let p = fb.tmp();
+                let len = fb.tmp();
+                fb.emit(format!("{} = extractvalue %MinstStr {}, 0", p, v));
+                fb.emit(format!("{} = extractvalue %MinstStr {}, 1", len, v));
+                fb.emit(format!(
+                    "call void @__minst_buf_push_slice(ptr {}, ptr {}, i64 {})",
+                    buf, p, len
+                ));
+                if owner.is_none() {
+                    self.drop_if_temp(fb, expr, v, &ty);
+                }
+            }
+            IrType::Bool => {
+                let p = fb.tmp();
+                let len = fb.tmp();
+                fb.emit(format!(
+                    "{} = select i1 {}, ptr @.fmt_true, ptr @.fmt_false",
+                    p, v
+                ));
+                fb.emit(format!("{} = select i1 {}, i64 4, i64 5", len, v));
+                fb.emit(format!(
+                    "call void @__minst_buf_push_slice(ptr {}, ptr {}, i64 {})",
+                    buf, p, len
+                ));
+            }
+            IrType::Char => {
+                fb.emit(format!(
+                    "call void @__minst_buf_push_char(ptr {}, i32 {})",
+                    buf, v
+                ));
+            }
+            IrType::Int(k) => {
+                let target = if k.is_signed() {
+                    IrType::Int(IntKind::I64)
+                } else {
+                    IrType::Int(IntKind::U64)
+                };
+                let v64 = self.coerce_value(fb, v, &ty, &target);
+                let helper = if k.is_signed() {
+                    "@lml_fmt_i64"
+                } else {
+                    "@lml_fmt_u64"
+                };
+                fb.emit(format!("call void {}(ptr {}, i64 {})", helper, buf, v64));
+            }
+            IrType::Float(_) => {
+                let v64 = self.coerce_value(fb, v, &ty, &IrType::Float(FloatKind::F64));
+                fb.emit(format!(
+                    "call void @lml_fmt_f64_general(ptr {}, double {}, i32 6)",
+                    buf, v64
+                ));
+            }
+            _ => {
+                let (sym, len) = self.intern_string(&format!("<{}>", ty.mangle()));
+                fb.emit(format!(
+                    "call void @__minst_buf_push_slice(ptr {}, ptr {}, i64 {})",
+                    buf, sym, len
+                ));
+                if owner.is_none() {
+                    self.drop_if_temp(fb, expr, v, &ty);
+                }
+            }
+        }
+        if let Some((ptr, oty)) = owner {
+            self.emit_drop_slot(fb, &ptr, &oty);
+        }
+    }
+
     pub(super) fn format_value_to_str(
         &mut self,
         fb: &mut FnBuilder,
@@ -449,38 +527,56 @@ impl<'a> LlvmCodegen<'a> {
                 if parts.is_empty() {
                     return (self.make_str_const(fb, ""), IrType::Str);
                 }
-                let mut acc: Option<(String, bool)> = None;
-                for part in parts {
-                    let (piece, piece_owned) = match part {
-                        StrPart::Literal(s) => (self.make_str_const(fb, s), false),
-                        StrPart::Expr(e) => {
-                            // Only the leading expression can remain borrowed
-                            // across a sibling. A literal suffix concatenates
-                            // immediately. A single expression escapes as str.
-                            let snapshot =
-                                acc.is_none() && !matches!(parts.get(1), Some(StrPart::Literal(_)));
-                            self.display_piece(fb, e, acc.as_ref(), snapshot)
+                if parts.iter().all(|p| matches!(p, StrPart::Literal(_))) {
+                    let mut folded = String::new();
+                    for part in parts {
+                        if let StrPart::Literal(s) = part {
+                            folded.push_str(s);
                         }
-                    };
-                    acc = Some(match acc {
-                        None => (piece, piece_owned),
-                        Some((prev, prev_owned)) => {
-                            let next = fb.tmp();
-                            fb.emit(format!(
-                                "{} = call %MinstStr @__minst_str_concat(%MinstStr {}, %MinstStr {})",
-                                next, prev, piece
-                            ));
-                            if prev_owned {
-                                self.emit_drop_val(fb, prev, &IrType::Str);
-                            }
-                            if piece_owned {
-                                self.emit_drop_val(fb, piece, &IrType::Str);
-                            }
-                            (next, true)
-                        }
-                    });
+                    }
+                    return (self.make_str_const(fb, &folded), IrType::Str);
                 }
-                (acc.unwrap().0, IrType::Str)
+                if parts.len() == 1 {
+                    let StrPart::Expr(e) = &parts[0] else {
+                        unreachable!()
+                    };
+                    let (piece, _) = self.display_piece(fb, e, None, true);
+                    return (piece, IrType::Str);
+                }
+                // Multi-part interpolation: accumulate directly into a single
+                // LmlByteBuf to avoid intermediate %MinstStr allocations and O(k^2) copies.
+                fb.push_scope();
+                let buf = fb.alloca("interp_buf", "%struct.LmlByteBuf");
+                fb.emit(format!("call void @lml_buf_init(ptr {})", buf));
+                fb.register_owned_buf(buf.clone());
+                for part in parts {
+                    if fb.terminated {
+                        break;
+                    }
+                    match part {
+                        StrPart::Literal(s) => {
+                            if !s.is_empty() {
+                                let (sym, len) = self.intern_string(s);
+                                fb.emit(format!(
+                                    "call void @__minst_buf_push_slice(ptr {}, ptr {}, i64 {})",
+                                    buf, sym, len
+                                ));
+                            }
+                        }
+                        StrPart::Expr(e) => {
+                            self.emit_append_expr_to_buf(fb, &buf, e);
+                        }
+                    }
+                }
+                // Transfer buffer ownership to @__minst_buf_to_str on normal completion;
+                // early exits already freed it via ScopeOwned::ByteBuf.
+                fb.pop_scope();
+                let res = fb.tmp();
+                fb.emit(format!(
+                    "{} = call %MinstStr @__minst_buf_to_str(ptr {})",
+                    res, buf
+                ));
+                (res, IrType::Str)
             }
             Expr::NoneLit(span) => {
                 let opt_ty = match expected {
@@ -1144,5 +1240,33 @@ impl<'a> LlvmCodegen<'a> {
         ));
         fb.emit(format!("{} = ptrtoint ptr {} to i64", sz, p));
         sz
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn multi_part_interpolation_and_print_use_single_byte_buf() {
+        let out = crate::compile_to_llvm_ir(
+            "interp.ms",
+            r#"fn build(a: i32, b: str, c: bool) -> str {
+    print("vals:", a, b, c)
+    return "a={a}, b={b}, c={c}, end"
+}
+fn main() { let _ = build(1, "x", true) }"#,
+        );
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let ir = out.llvm_ir.unwrap();
+        let body = ir
+            .split_once("define %MinstStr @minst_fn_build(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(!body.contains("@__minst_str_concat("));
+        assert_eq!(body.matches("@lml_buf_init(").count(), 2);
+        assert_eq!(body.matches("@__minst_buf_to_str(").count(), 2);
+        assert!(body.contains("@lml_fmt_i64("));
     }
 }

@@ -44,28 +44,6 @@ fn hex_digit(b: u8) -> u32? {
     return none
 }
 
-fn push_utf8_cp(mut bytes: [u8], cp_in: u32) {
-    var cp = cp_in
-    if (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF {
-        cp = 0xFFFD
-    }
-    if cp <= 0x7F {
-        bytes.push(cp as u8)
-    } else if cp <= 0x7FF {
-        bytes.push((0xC0 + (cp / 64)) as u8)
-        bytes.push((0x80 + (cp % 64)) as u8)
-    } else if cp <= 0xFFFF {
-        bytes.push((0xE0 + (cp / 4096)) as u8)
-        bytes.push((0x80 + ((cp / 64) % 64)) as u8)
-        bytes.push((0x80 + (cp % 64)) as u8)
-    } else {
-        bytes.push((0xF0 + (cp / 262144)) as u8)
-        bytes.push((0x80 + ((cp / 4096) % 64)) as u8)
-        bytes.push((0x80 + ((cp / 64) % 64)) as u8)
-        bytes.push((0x80 + (cp % 64)) as u8)
-    }
-}
-
 fn skip_ws(mut p: Parser) {
     while p.pos < p.len {
         let b = __minst_str_byte_at(p.src, p.pos)
@@ -158,11 +136,11 @@ fn parse_string_raw(mut p: Parser) -> Result<str, str> {
                         return err("invalid low surrogate in JSON string")
                     }
                     let cp = 0x10000 + ((u1 - 0xD800) * 1024) + (u2 - 0xDC00)
-                    push_utf8_cp(mut out, cp)
+                    str.push_utf8(mut out, cp)
                 } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
                     return err("unexpected lone low surrogate in JSON string")
                 } else {
-                    push_utf8_cp(mut out, u1)
+                    str.push_utf8(mut out, u1)
                 }
             } else {
                 return err("invalid escape character in JSON string")
@@ -528,47 +506,148 @@ fn newline(mut out: [u8], indent: usize?, level: usize) {
     }
 }
 
+extern fn __minst_json_arr_data(xs: [Value]) -> usize
+extern fn __minst_json_arr_elem_addr(data: usize, idx: usize) -> usize
+extern fn __minst_json_obj_data(m: Map<str, Value>) -> usize
+extern fn __minst_json_obj_slots(m: Map<str, Value>) -> usize
+extern fn __minst_json_obj_entry_alive(entries: usize, idx: usize) -> bool
+extern fn __minst_json_obj_entry_key(entries: usize, idx: usize) -> str
+extern fn __minst_json_obj_entry_val_addr(entries: usize, idx: usize) -> usize
+extern fn __minst_json_val_tag(addr: usize) -> i32
+extern fn __minst_json_val_bool(addr: usize) -> bool
+extern fn __minst_json_val_int(addr: usize) -> i64
+extern fn __minst_json_val_float(addr: usize) -> f64
+extern fn __minst_json_val_str(addr: usize) -> str
+extern fn __minst_json_val_arr_data(addr: usize) -> usize
+extern fn __minst_json_val_arr_len(addr: usize) -> usize
+extern fn __minst_json_val_obj_data(addr: usize) -> usize
+extern fn __minst_json_val_obj_slots(addr: usize) -> usize
+
+type WriteFrame {
+    is_obj: bool
+    data: usize
+    count: usize
+    idx: usize
+    wrote: bool
+}
+
 fn write_value(mut out: [u8], v: Value, indent: usize?, level: usize) {
+    var stack: [WriteFrame] = []
     match v {
-        Value.Null => append_text(mut out, "null")
-        Value.Bool(b) => append_text(mut out, if b { "true" } else { "false" })
-        Value.Int(n) => append_text(mut out, "{n}")
-        Value.Float(x) => append_text(mut out, float_text(x))
-        Value.Str(s) => append_escaped(mut out, s)
+        Value.Null => {
+            append_text(mut out, "null")
+            return
+        }
+        Value.Bool(b) => {
+            append_text(mut out, if b { "true" } else { "false" })
+            return
+        }
+        Value.Int(n) => {
+            append_text(mut out, "{n}")
+            return
+        }
+        Value.Float(x) => {
+            append_text(mut out, float_text(x))
+            return
+        }
+        Value.Str(s) => {
+            append_escaped(mut out, s)
+            return
+        }
         Value.Array(items) => {
             out.push('[' as u8)
-            for i, item in items {
-                if i > 0 {
-                    out.push(',' as u8)
-                }
-                newline(mut out, indent, level + 1)
-                write_value(mut out, item, indent, level + 1)
+            let n = len(items)
+            if n == 0 {
+                out.push(']' as u8)
+                return
             }
-            if !is_empty(items) {
-                newline(mut out, indent, level)
-            }
-            out.push(']' as u8)
+            stack.push(WriteFrame { is_obj: false, data: __minst_json_arr_data(items), count: n, idx: 0, wrote: false })
         }
         Value.Object(obj) => {
             out.push('{' as u8)
-            var first = true
-            for key, val in obj {
-                if !first {
-                    out.push(',' as u8)
-                }
-                first = false
-                newline(mut out, indent, level + 1)
-                append_escaped(mut out, key)
-                out.push(':' as u8)
-                if indent != none {
-                    out.push(32)
-                }
-                write_value(mut out, val, indent, level + 1)
+            let n = __minst_json_obj_slots(obj)
+            if n == 0 {
+                out.push('}' as u8)
+                return
             }
-            if !first {
-                newline(mut out, indent, level)
+            stack.push(WriteFrame { is_obj: true, data: __minst_json_obj_data(obj), count: n, idx: 0, wrote: false })
+        }
+    }
+    while !is_empty(stack) {
+        let top = len(stack) - 1
+        var frame = stack[top]
+        var elem_addr: usize = 0
+        if !frame.is_obj {
+            if frame.idx >= frame.count {
+                if frame.wrote {
+                    newline(mut out, indent, level + top)
+                }
+                out.push(']' as u8)
+                let _ = stack.pop()
+                continue
             }
-            out.push('}' as u8)
+            if frame.wrote {
+                out.push(',' as u8)
+            }
+            elem_addr = __minst_json_arr_elem_addr(frame.data, frame.idx)
+            frame.idx += 1
+            frame.wrote = true
+            stack[top] = frame
+            newline(mut out, indent, level + top + 1)
+        } else {
+            while frame.idx < frame.count && !__minst_json_obj_entry_alive(frame.data, frame.idx) {
+                frame.idx += 1
+            }
+            if frame.idx >= frame.count {
+                if frame.wrote {
+                    newline(mut out, indent, level + top)
+                }
+                out.push('}' as u8)
+                let _ = stack.pop()
+                continue
+            }
+            if frame.wrote {
+                out.push(',' as u8)
+            }
+            let entry_idx = frame.idx
+            frame.idx += 1
+            frame.wrote = true
+            stack[top] = frame
+            newline(mut out, indent, level + top + 1)
+            append_escaped(mut out, __minst_json_obj_entry_key(frame.data, entry_idx))
+            out.push(':' as u8)
+            if indent != none {
+                out.push(32)
+            }
+            elem_addr = __minst_json_obj_entry_val_addr(frame.data, entry_idx)
+        }
+        let tag = __minst_json_val_tag(elem_addr)
+        if tag == 0 {
+            append_text(mut out, "null")
+        } else if tag == 1 {
+            append_text(mut out, if __minst_json_val_bool(elem_addr) { "true" } else { "false" })
+        } else if tag == 2 {
+            append_text(mut out, "{__minst_json_val_int(elem_addr)}")
+        } else if tag == 3 {
+            append_text(mut out, float_text(__minst_json_val_float(elem_addr)))
+        } else if tag == 4 {
+            append_escaped(mut out, __minst_json_val_str(elem_addr))
+        } else if tag == 5 {
+            out.push('[' as u8)
+            let n = __minst_json_val_arr_len(elem_addr)
+            if n == 0 {
+                out.push(']' as u8)
+            } else {
+                stack.push(WriteFrame { is_obj: false, data: __minst_json_val_arr_data(elem_addr), count: n, idx: 0, wrote: false })
+            }
+        } else {
+            out.push('{' as u8)
+            let n = __minst_json_val_obj_slots(elem_addr)
+            if n == 0 {
+                out.push('}' as u8)
+            } else {
+                stack.push(WriteFrame { is_obj: true, data: __minst_json_val_obj_data(elem_addr), count: n, idx: 0, wrote: false })
+            }
         }
     }
 }

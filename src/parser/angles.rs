@@ -52,6 +52,8 @@ impl Parser<'_> {
             }
         }
         self.pos = 0;
+        self.depth = 0;
+        self.depth_exceeded = false;
         self.diagnostics.clear();
         *Arc::make_mut(&mut self.angle_names) = names;
     }
@@ -85,6 +87,8 @@ impl Parser<'_> {
         self.ambiguous_members.clear();
         self.diagnostics.clear();
         self.pos = 0;
+        self.depth = 0;
+        self.depth_exceeded = false;
         self.pending_gt = None;
         self.next_expr = 0;
         if let Some(sites) = &mut self.sites {
@@ -154,11 +158,13 @@ impl Parser<'_> {
     ) -> Option<Vec<TypeExpr>> {
         let saved_pos = self.pos;
         let saved_diags = self.diagnostics.len();
+        let saved_depth_exceeded = self.depth_exceeded;
         let saved_pending_gt = self.pending_gt.clone();
         let saved_hints = self.format_hints.as_ref().map_or(0, Vec::len);
         let args = self.parse_possible_type_args(callee, allow_struct_lit);
         if args.is_none() {
             self.pos = saved_pos;
+            self.depth_exceeded = saved_depth_exceeded;
             self.pending_gt = saved_pending_gt;
             if let Some(hints) = &mut self.format_hints {
                 hints.truncate(saved_hints);

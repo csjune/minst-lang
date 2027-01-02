@@ -2,6 +2,61 @@
 //! Reading embedded data is a build operation, never an editor query.
 use super::*;
 use crate::typed::NativeAddress;
+use std::path::{Component, Path, PathBuf};
+
+pub(crate) const MAX_EMBED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Returns whether an LLVM external symbol name belongs to the compiler/runtime namespace.
+pub(crate) fn is_reserved_external_symbol(name: &str) -> bool {
+    name == "minst_main"
+        || name.starts_with("__minst_")
+        || name.starts_with("minst_fn_")
+        || name.starts_with("minst_mod_")
+        || name.starts_with("minst_m_")
+        || name.starts_with("minst.")
+        || name.starts_with("minst_g.")
+        || name.starts_with("mc.")
+        || name.starts_with("test.")
+}
+
+pub(crate) fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for ancestor in absolute.ancestors() {
+        if let Ok(real) = ancestor.canonicalize() {
+            let mut out = real;
+            if let Ok(rest) = absolute.strip_prefix(ancestor) {
+                for comp in rest.components() {
+                    match comp {
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other),
+                    }
+                }
+            }
+            return out;
+        }
+    }
+    absolute
+}
+
+pub(crate) fn embed_confinement_root(mod_dir: &Path, entry_root: Option<&Path>) -> PathBuf {
+    let resolved_mod = resolve_existing_prefix(mod_dir);
+    if let Some(project) = resolved_mod
+        .ancestors()
+        .find(|dir| dir.join("lml.json").is_file() && dir.join("src/main.ms").is_file())
+    {
+        return project.to_path_buf();
+    }
+    if let Some(entry_root) = entry_root {
+        let resolved_entry = resolve_existing_prefix(entry_root);
+        if resolved_mod.starts_with(&resolved_entry) {
+            return resolved_entry;
+        }
+    }
+    resolved_mod
+}
 
 pub(super) fn requires_source(name: &str) -> bool {
     matches!(
@@ -172,8 +227,8 @@ impl Checker<'_> {
                     return;
                 };
                 if field == "embed" {
-                    let Some(path) = plain_string(expr).filter(|s| {
-                        !s.is_empty() && !s.contains('\0') && std::path::Path::new(s).is_relative()
+                    let Some(raw_path) = plain_string(expr).filter(|s| {
+                        !s.is_empty() && !s.contains('\0') && Path::new(s).is_relative()
                     }) else {
                         self.error(
                             "E207",
@@ -182,10 +237,13 @@ impl Checker<'_> {
                         );
                         return;
                     };
-                    let path = std::path::Path::new(self.file)
-                        .parent()
-                        .unwrap_or(std::path::Path::new(""))
-                        .join(path);
+                    let path = match self.validate_embed_path(&raw_path) {
+                        Ok(path) => path,
+                        Err(message) => {
+                            self.error("E207", expr.span(), message);
+                            return;
+                        }
+                    };
                     NativeAddress::Embed { path, align }
                 } else {
                     let Some(size) = self
@@ -208,6 +266,56 @@ impl Checker<'_> {
             }
         };
         self.plan.native_addresses.insert(expr.id(), address);
+    }
+
+    fn validate_embed_path(&self, raw_path: &str) -> Result<PathBuf, &'static str> {
+        let mod_parent = Path::new(self.file).parent().unwrap_or(Path::new(""));
+        let mod_dir = if mod_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            mod_parent
+        };
+        let root = embed_confinement_root(mod_dir, self.entry_root.as_deref());
+        let mut cur = resolve_existing_prefix(mod_dir);
+
+        for comp in Path::new(raw_path).components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => {
+                    return Err("embedded path must be relative to the declaring module");
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !cur.pop() || !cur.starts_with(&root) {
+                        return Err(
+                            "embedded path escapes the module or project root directory (`..` not allowed outside root)",
+                        );
+                    }
+                }
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    if let Ok(real) = cur.canonicalize() {
+                        cur = real;
+                        if !cur.starts_with(&root) {
+                            return Err(
+                                "embedded path resolves outside the module or project root directory",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !cur.starts_with(&root) {
+            return Err("embedded path resolves outside the module or project root directory");
+        }
+        if let Ok(meta) = std::fs::metadata(&cur) {
+            if !meta.is_file() {
+                return Err("embedded path must point to a regular file");
+            }
+            if meta.len() > MAX_EMBED_BYTES {
+                return Err("embedded file exceeds maximum size of 64 MiB");
+            }
+        }
+        Ok(mod_parent.join(raw_path))
     }
 }
 
@@ -326,8 +434,29 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_external_abi(&mut self, f: &ExternFnDecl) {
+        let is_std = self.module_id.starts_with("std.");
         match &f.target {
-            ExternalTarget::Direct => {}
+            ExternalTarget::Direct => {
+                if !is_std {
+                    if f.name == "__minst_live_alloc_count" {
+                        if !f.params.is_empty()
+                            || !f.ret_ty.as_ref().is_some_and(|ty| named(ty, "i64"))
+                        {
+                            self.error(
+                                "E207",
+                                f.span,
+                                "`__minst_live_alloc_count` must have signature `() -> i64`",
+                            );
+                        }
+                    } else if is_reserved_external_symbol(&f.name) {
+                        self.error(
+                            "E200",
+                            f.span,
+                            format!("external symbol `{}` is reserved by the runtime", f.name),
+                        );
+                    }
+                }
+            }
             ExternalTarget::Indirect => {
                 if f.param_abi.first() != Some(&ExternalAbi::Pointer) {
                     self.error(
@@ -346,17 +475,12 @@ impl Checker<'_> {
                     })
                 {
                     self.error("E207", f.span, "invalid external symbol name");
-                } else if s == "minst_main"
-                    || s.starts_with("__minst_")
-                    || s.starts_with("minst.")
-                    || s.starts_with("minst_g.")
-                    || s.starts_with("mc.")
-                    || s.starts_with("test.")
-                    || s.starts_with("minst_fn_")
-                    || s.starts_with("minst_mod_")
-                    || s.starts_with("minst_m_")
-                {
-                    self.error("E200", f.span, "external symbol is reserved by the runtime");
+                } else if !is_std && is_reserved_external_symbol(s) {
+                    self.error(
+                        "E200",
+                        f.span,
+                        format!("external symbol `{s}` is reserved by the runtime"),
+                    );
                 } else if s.starts_with("llvm.") && !self.valid_intrinsic(f, s) {
                     self.error(
                         "E207",
@@ -490,5 +614,88 @@ extern fn leading(x:u32,flag:bool)->u32="llvm.ctlz.i32"
                 code,
             );
         }
+    }
+
+    #[test]
+    fn reserved_external_symbols_are_enforced_for_direct_and_symbol_targets() {
+        for sym in [
+            "minst_main",
+            "__minst_internal",
+            "minst_fn_foo",
+            "minst_mod_bar",
+            "minst_m_baz",
+        ] {
+            reject(&format!("extern fn {sym}()"), "E200");
+            reject(&format!(r#"extern fn alias() = "{sym}""#), "E200");
+        }
+        for sym in ["minst.copy", "minst_g.foo", "mc.check", "test.run"] {
+            reject(&format!(r#"extern fn alias() = "{sym}""#), "E200");
+        }
+        // Allowed user FFI symbols and the diagnostic alloc hook continue to check cleanly.
+        assert!(crate::check_source("ok.ms", "extern fn lml_exit(status: i32)").is_empty());
+        assert!(
+            crate::check_source("ok.ms", "extern fn __minst_live_alloc_count() -> i64").is_empty()
+        );
+    }
+
+    #[test]
+    fn native_embed_enforces_confinement_and_size_limit() {
+        let dir = crate::output::create_temp_dir(&std::env::temp_dir(), "minst_embed_sec").unwrap();
+        let outside = crate::output::write_temp_file(
+            &std::env::temp_dir(),
+            "minst_outside",
+            ".bin",
+            b"secret",
+        )
+        .unwrap();
+        let ok_file = dir.join("ok.bin");
+        std::fs::write(&ok_file, b"hello").unwrap();
+        let huge_file = dir.join("huge.bin");
+        {
+            let f = std::fs::File::create(&huge_file).unwrap();
+            f.set_len(super::MAX_EMBED_BYTES + 1).unwrap();
+        }
+        let main_path = dir.join("app.ms");
+        let main_str = main_path.to_string_lossy().into_owned();
+
+        // Valid relative embed inside base directory
+        let ok_src = "use std.native as mem\nfn main() { print(mem.embed(\"ok.bin\", 1)) }\n";
+        assert!(crate::check_source(&main_str, ok_src).is_empty());
+
+        // Parent traversal escaping base directory is rejected
+        let escape_src = format!(
+            "use std.native as mem\nfn main() {{ print(mem.embed(\"../{}\", 1)) }}\n",
+            outside.file_name().unwrap().to_string_lossy()
+        );
+        let escape_diags = crate::check_source(&main_str, &escape_src);
+        assert!(
+            escape_diags.iter().any(|d| d.code == "E207"),
+            "{escape_diags:?}"
+        );
+
+        // Oversized (> 64 MiB) embed is rejected
+        let huge_src = "use std.native as mem\nfn main() { print(mem.embed(\"huge.bin\", 1)) }\n";
+        let huge_diags = crate::check_source(&main_str, huge_src);
+        assert!(
+            huge_diags.iter().any(|d| d.code == "E207"),
+            "{huge_diags:?}"
+        );
+
+        // Symlink pointing outside base directory is rejected
+        #[cfg(unix)]
+        {
+            let link = dir.join("escape_link.bin");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let link_src =
+                "use std.native as mem\nfn main() { print(mem.embed(\"escape_link.bin\", 1)) }\n";
+            let link_diags = crate::check_source(&main_str, link_src);
+            assert!(
+                link_diags.iter().any(|d| d.code == "E207"),
+                "{link_diags:?}"
+            );
+        }
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,7 +26,7 @@ pub fn parse_endpoint(host_port: str) -> Result<Endpoint, str> {
 }
 
 pub type TcpStream : Drop {
-    pub fd: i64
+    fd: i64
 
     pub fn connect(endpoint: str, timeout_secs: i32) -> Result<TcpStream, str> {
         let ep = parse_endpoint(endpoint)?

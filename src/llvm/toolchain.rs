@@ -1,5 +1,7 @@
-fn join_exe(dir: &std::path::Path, base: &str) -> std::path::PathBuf {
-    dir.join(format!("{}{}", base, std::env::consts::EXE_SUFFIX))
+use std::path::{Path, PathBuf};
+
+pub(crate) fn join_exe(dir: &Path, stem: &str) -> PathBuf {
+    crate::lml::join_exe(dir, stem)
 }
 
 /// Prefer the newest installed LLVM/Clang driver (`clang-23` down to `clang`), or `MINST_CLANG` / `LLVM_BIN`.

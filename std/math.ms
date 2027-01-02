@@ -56,6 +56,7 @@ pub fn abs(x: f64) -> f64 {
     return __minst_math_abs(x)
 }
 
+// Wraps at i64::MIN (-9223372036854775808), matching two's-complement negation.
 pub fn abs_i64(x: i64) -> i64 {
     if x < 0 {
         return -x

@@ -41,39 +41,56 @@ impl<'a> LlvmCodegen<'a> {
                 h
             }
             IrType::Float(FloatKind::F32) => {
+                let is_nan = fb.tmp();
                 let is_zero = fb.tmp();
-                let norm = fb.tmp();
-                let bits = fb.tmp();
+                let raw_bits = fb.tmp();
+                let z_bits = fb.tmp();
+                let canon_bits = fb.tmp();
                 let z = fb.tmp();
                 let h = fb.tmp();
+                fb.emit(format!("{} = fcmp uno float {}, {}", is_nan, val, val));
                 fb.emit(format!(
                     "{} = fcmp oeq float {}, 0.000000e+00",
                     is_zero, val
                 ));
+                fb.emit(format!("{} = bitcast float {} to i32", raw_bits, val));
                 fb.emit(format!(
-                    "{} = select i1 {}, float 0.000000e+00, float {}",
-                    norm, is_zero, val
+                    "{} = select i1 {}, i32 0, i32 {}",
+                    z_bits, is_zero, raw_bits
                 ));
-                fb.emit(format!("{} = bitcast float {} to i32", bits, norm));
-                fb.emit(format!("{} = zext i32 {} to i64", z, bits));
+                fb.emit(format!(
+                    "{} = select i1 {}, i32 2143289344, i32 {}",
+                    canon_bits, is_nan, z_bits
+                ));
+                fb.emit(format!("{} = zext i32 {} to i64", z, canon_bits));
                 fb.emit(format!("{} = call i64 @__minst_hash_u64(i64 {})", h, z));
                 h
             }
             IrType::Float(FloatKind::F64) => {
+                let is_nan = fb.tmp();
                 let is_zero = fb.tmp();
-                let norm = fb.tmp();
-                let bits = fb.tmp();
+                let raw_bits = fb.tmp();
+                let z_bits = fb.tmp();
+                let canon_bits = fb.tmp();
                 let h = fb.tmp();
+                fb.emit(format!("{} = fcmp uno double {}, {}", is_nan, val, val));
                 fb.emit(format!(
                     "{} = fcmp oeq double {}, 0.000000e+00",
                     is_zero, val
                 ));
+                fb.emit(format!("{} = bitcast double {} to i64", raw_bits, val));
                 fb.emit(format!(
-                    "{} = select i1 {}, double 0.000000e+00, double {}",
-                    norm, is_zero, val
+                    "{} = select i1 {}, i64 0, i64 {}",
+                    z_bits, is_zero, raw_bits
                 ));
-                fb.emit(format!("{} = bitcast double {} to i64", bits, norm));
-                fb.emit(format!("{} = call i64 @__minst_hash_u64(i64 {})", h, bits));
+                fb.emit(format!(
+                    "{} = select i1 {}, i64 9221120237041090560, i64 {}",
+                    canon_bits, is_nan, z_bits
+                ));
+                fb.emit(format!(
+                    "{} = call i64 @__minst_hash_u64(i64 {})",
+                    h, canon_bits
+                ));
                 h
             }
             IrType::Str => {
@@ -83,12 +100,14 @@ impl<'a> LlvmCodegen<'a> {
                 );
                 let p = fb.tmp();
                 let l = fb.tmp();
+                let seed = fb.tmp();
                 let h = fb.tmp();
                 fb.emit(format!("{} = extractvalue %MinstStr {}, 0", p, val));
                 fb.emit(format!("{} = extractvalue %MinstStr {}, 1", l, val));
+                fb.emit(format!("{} = call i64 @__minst_get_hash_seed()", seed));
                 fb.emit(format!(
-                    "{} = call i64 @lml_murmur_hash64a(ptr {}, i64 {}, i64 0)",
-                    h, p, l
+                    "{} = call i64 @lml_murmur_hash64a(ptr {}, i64 {}, i64 {})",
+                    h, p, l, seed
                 ));
                 h
             }
@@ -342,45 +361,57 @@ impl<'a> LlvmCodegen<'a> {
                     tag_h, tag64
                 ));
                 if let Some(el) = self.enum_layouts.get(ename).cloned() {
-                    for vname in &el.variant_order {
-                        if let Some(vl) = el.variants.get(vname) {
-                            let Some(slot_idx) = vl.tuple_slot else {
-                                continue;
-                            };
-                            let matched = fb.tmp();
-                            fb.emit(format!("{} = icmp eq i32 {}, {}", matched, tag, vl.tag));
-                            let hit_lbl = fb.label("hash.var");
-                            let next_lbl = fb.label("hash.next");
-                            fb.emit(format!(
-                                "br i1 {}, label %{}, label %{}",
-                                matched, hit_lbl, next_lbl
-                            ));
+                    let has_any_payload = el.variants.values().any(EnumVariantLayout::has_payload);
+                    if has_any_payload {
+                        let src_slot = fb.alloca("hash_enum", &lty);
+                        fb.emit(format!("store {} %src, ptr {}", lty, src_slot));
+                        let pay_ptr = fb.tmp();
+                        fb.emit(format!(
+                            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                            pay_ptr, lty, src_slot
+                        ));
+                        for vname in &el.variant_order {
+                            if let Some(vl) = el.variants.get(vname)
+                                && vl.has_payload()
+                            {
+                                let matched = fb.tmp();
+                                fb.emit(format!("{} = icmp eq i32 {}, {}", matched, tag, vl.tag));
+                                let hit_lbl = fb.label("hash.var");
+                                let next_lbl = fb.label("hash.next");
+                                fb.emit(format!(
+                                    "br i1 {}, label %{}, label %{}",
+                                    matched, hit_lbl, next_lbl
+                                ));
 
-                            fb.start_block(&hit_lbl);
-                            let inner_tys: Vec<String> =
-                                vl.field_types.iter().map(IrType::llvm_val_ty).collect();
-                            let tup_lty = format!("{{ {} }}", inner_tys.join(", "));
-                            let tup = fb.tmp();
-                            fb.emit(format!("{} = extractvalue {} %src, {}", tup, lty, slot_idx));
-                            let mut acc = tag_h.clone();
-                            for (fi, fty) in vl.field_types.iter().enumerate() {
-                                let fv = fb.tmp();
-                                fb.emit(format!(
-                                    "{} = extractvalue {} {}, {}",
-                                    fv, tup_lty, tup, fi
-                                ));
-                                let fh = self.emit_hash_val(&mut fb, &fv, fty);
-                                let nxt = fb.tmp();
-                                fb.emit(format!(
-                                    "{} = call i64 @__minst_hash_mix(i64 {}, i64 {})",
-                                    nxt, acc, fh
-                                ));
-                                acc = nxt;
+                                fb.start_block(&hit_lbl);
+                                let tup_lty = vl.payload_llvm_ty();
+                                let mut acc = tag_h.clone();
+                                for (fi, fty) in vl.field_types.iter().enumerate() {
+                                    let fp = fb.tmp();
+                                    let fv = fb.tmp();
+                                    fb.emit(format!(
+                                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                                        fp, tup_lty, pay_ptr, fi
+                                    ));
+                                    fb.emit(format!(
+                                        "{} = load {}, ptr {}",
+                                        fv,
+                                        fty.llvm_val_ty(),
+                                        fp
+                                    ));
+                                    let fh = self.emit_hash_val(&mut fb, &fv, fty);
+                                    let nxt = fb.tmp();
+                                    fb.emit(format!(
+                                        "{} = call i64 @__minst_hash_mix(i64 {}, i64 {})",
+                                        nxt, acc, fh
+                                    ));
+                                    acc = nxt;
+                                }
+                                fb.emit(format!("ret i64 {}", acc));
+                                fb.terminated = true;
+
+                                fb.start_block(&next_lbl);
                             }
-                            fb.emit(format!("ret i64 {}", acc));
-                            fb.terminated = true;
-
-                            fb.start_block(&next_lbl);
                         }
                     }
                 }
@@ -395,5 +426,31 @@ impl<'a> LlvmCodegen<'a> {
         }
 
         self.finish_function(format!("define i64 @{}({} %src) nounwind", sym, lty), &fb);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn map_hashing_uses_canonical_nan_and_per_process_seed() {
+        let out = crate::compile_to_llvm_ir(
+            "hash.ms",
+            r#"fn main() {
+    var ms = Map<str, i32>.new()
+    ms.insert("a", 1)
+    var mf = Map<f64, i32>.new()
+    mf.insert(0.0 / 0.0, 2)
+    var m32 = Map<f32, i32>.new()
+    m32.insert((0.0 as f32) / (0.0 as f32), 3)
+}"#,
+        );
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let ir = out.llvm_ir.unwrap();
+        assert!(ir.contains("define internal i64 @__minst_get_hash_seed()"));
+        assert!(ir.contains("call i64 @__minst_get_hash_seed()"));
+        assert!(ir.contains("9221120237041090560"));
+        assert!(ir.contains("2143289344"));
+        assert!(ir.contains("fcmp uno double"));
+        assert!(ir.contains("fcmp uno float"));
     }
 }

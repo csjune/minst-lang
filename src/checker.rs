@@ -15,6 +15,9 @@ pub(crate) use flow::block_always_diverges;
 mod inference;
 mod naming;
 mod native;
+pub(crate) use native::{
+    MAX_EMBED_BYTES, embed_confinement_root, is_reserved_external_symbol, resolve_existing_prefix,
+};
 mod nominal;
 mod patterns;
 mod recursion;
@@ -230,9 +233,17 @@ fn analyze_with_bindings<'a>(
 
     // An imported generic can store a caller-defined resource.
     let has_generic_drop = registry.values().any(SymbolTable::has_generic_drop);
+    let entry_root = loaded.modules.first().map(|m| {
+        std::path::Path::new(&m.file)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf()
+    });
     let modules = loaded.index();
     let module_checker = |m: &'a crate::module::LoadedModule| {
         let mut c = Checker::new(&m.file);
+        c.entry_root = entry_root.clone();
         c.has_generic_drop = has_generic_drop;
         c.module_id = m.id.clone();
         c.imports = modules.type_imports(m);
@@ -275,6 +286,7 @@ fn analyze_with_bindings<'a>(
 pub struct Checker<'a> {
     index: Option<&'a mut bindings::Index>,
     file: &'a str,
+    entry_root: Option<std::path::PathBuf>,
     module_id: String,
     imports: HashMap<String, String>,
     registry: HashMap<String, SymbolTable>,
@@ -313,6 +325,7 @@ impl<'a> Checker<'a> {
         Self {
             index: None,
             file,
+            entry_root: None,
             module_id: String::new(),
             imports: HashMap::new(),
             registry: HashMap::new(),
@@ -556,25 +569,6 @@ impl<'a> Checker<'a> {
                         self.symbols.non_addressable.insert(ef.name.clone());
                     }
                     self.check_function_name(&ef.name, ef.span);
-                    if !self.module_id.starts_with("std.") {
-                        if ef.name == "__minst_live_alloc_count" {
-                            if !ef.params.is_empty()
-                                || !ef.ret_ty.as_ref().is_some_and(|ty| named(ty, "i64"))
-                            {
-                                self.error(
-                                    "E207",
-                                    ef.span,
-                                    "`__minst_live_alloc_count` must have signature `() -> i64`",
-                                );
-                            }
-                        } else if ef.name == "minst_main" || ef.name.starts_with("__minst_") {
-                            self.error(
-                                "E200",
-                                ef.span,
-                                format!("external symbol `{}` is reserved by the runtime", ef.name),
-                            );
-                        }
-                    }
                     if self.symbols.functions.contains_key(&ef.name) {
                         self.error(
                             "E200",
@@ -1560,6 +1554,26 @@ impl<'a> Checker<'a> {
 
     fn check_binary(&mut self, op: BinaryOp, l: &TypeExpr, r: &TypeExpr, span: Span) {
         use BinaryOp::*;
+        if matches!(op, Lt | Le | Gt | Ge) && self.types_compatible(l, r) {
+            for operand_ty in [l, r] {
+                if let TypeExpr::Named { name, args, .. } = operand_ty
+                    && args.is_empty()
+                    && self.current_generics.contains_key(name)
+                    && !self.type_satisfies_bound(operand_ty, "Ord")
+                {
+                    self.error_hint(
+                        "E211",
+                        span,
+                        format!(
+                            "type parameter `{}` cannot be ordered without trait bound `Ord`",
+                            name
+                        ),
+                        format!("add `: Ord` to generic parameter `{}`", name),
+                    );
+                    return;
+                }
+            }
+        }
         let valid = self.types_compatible(l, r)
             && match op {
                 Eq | Neq => true,
@@ -2473,30 +2487,7 @@ impl<'a> Checker<'a> {
                 right,
                 span,
             } => {
-                let (lt, rt) = self.binary_operands(*op, left, right, *span);
-                if matches!(
-                    op,
-                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-                ) {
-                    for operand_ty in [&lt, &rt].into_iter().flatten() {
-                        if let TypeExpr::Named { name, args, .. } = operand_ty
-                            && args.is_empty()
-                            && self.current_generics.contains_key(name)
-                            && !self.type_satisfies_bound(operand_ty, "Ord")
-                        {
-                            self.error_hint(
-                                            "E211",
-                                            span.source,
-                                            format!(
-                                                "type parameter `{}` cannot be ordered without trait bound `Ord`",
-                                                name
-                                            ),
-                                            format!("add `: Ord` to generic parameter `{}`", name),
-                                        );
-                            break;
-                        }
-                    }
-                }
+                let (lt, _rt) = self.binary_operands(*op, left, right, *span);
                 match op {
                     BinaryOp::Eq
                     | BinaryOp::Neq
@@ -4068,6 +4059,29 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
                 let parts: Vec<String> = args.iter().map(format_type_expr).collect();
                 format!("{}<{}>", name, parts.join(", "))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    #[test]
+    fn generic_ordering_without_ord_emits_only_e211() {
+        for op in ["<", "<=", ">", ">="] {
+            let src = format!("fn cmp<T>(a: T, b: T) -> bool {{ return a {op} b }}\n");
+            let diags = crate::check_source("ord.ms", &src);
+            assert_eq!(
+                diags.len(),
+                1,
+                "expected single diagnostic for `{op}`, got {diags:?}"
+            );
+            assert_eq!(diags[0].code, "E211");
+            assert!(
+                diags[0]
+                    .hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("add `: Ord` to generic parameter `T`"))
+            );
         }
     }
 }

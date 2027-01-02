@@ -88,7 +88,7 @@ pub fn rename(src: str, dst: str) -> Result<(), str> {
 }
 
 pub type File : Drop {
-    pub fd: i64
+    fd: i64
 
     pub fn open_read(path: str) -> Result<File, str> {
         check_path(path)?

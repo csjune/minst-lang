@@ -646,6 +646,10 @@ impl<'a> LlvmCodegen<'a> {
         val: &str,
         ty: &IrType,
     ) -> Option<String> {
+        fn pattern_needs_check(pat: &Pattern) -> bool {
+            !matches!(pat, Pattern::Wildcard(_) | Pattern::Ident(_, _))
+        }
+
         match pat {
             Pattern::Wildcard(_) | Pattern::Ident(_, _) => None,
             Pattern::NonePat(_) => {
@@ -670,26 +674,39 @@ impl<'a> LlvmCodegen<'a> {
                 ));
                 let is_some = fb.tmp();
                 fb.emit(format!("{} = icmp eq i8 {}, 1", is_some, tag));
-                if matches!(inner.as_ref(), Pattern::Wildcard(_) | Pattern::Ident(_, _)) {
-                    Some(is_some)
-                } else if let IrType::Option(inner_ty) = ty {
-                    let payload = fb.tmp();
-                    fb.emit(format!(
-                        "{} = extractvalue {} {}, 1",
-                        payload,
-                        ty.llvm_val_ty(),
-                        val
-                    ));
-                    if let Some(sub) = self.emit_pattern_check(fb, inner, &payload, inner_ty) {
-                        let both = fb.tmp();
-                        fb.emit(format!("{} = and i1 {}, {}", both, is_some, sub));
-                        Some(both)
-                    } else {
-                        Some(is_some)
-                    }
-                } else {
-                    Some(is_some)
+                if !pattern_needs_check(inner) {
+                    return Some(is_some);
                 }
+                let IrType::Option(inner_ty) = ty else {
+                    return Some(is_some);
+                };
+                let false_pred = fb.current_block.clone();
+                let inner_lbl = fb.label("pat.some");
+                let done_lbl = fb.label("pat.done");
+                fb.emit(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    is_some, inner_lbl, done_lbl
+                ));
+                fb.start_block(&inner_lbl);
+                let payload = fb.tmp();
+                fb.emit(format!(
+                    "{} = extractvalue {} {}, 1",
+                    payload,
+                    ty.llvm_val_ty(),
+                    val
+                ));
+                let sub = self
+                    .emit_pattern_check(fb, inner, &payload, inner_ty)
+                    .unwrap_or_else(|| "true".to_string());
+                let inner_end = fb.current_block.clone();
+                fb.emit(format!("br label %{}", done_lbl));
+                fb.start_block(&done_lbl);
+                let res = fb.tmp();
+                fb.emit(format!(
+                    "{} = phi i1 [ false, %{} ], [ {}, %{} ]",
+                    res, false_pred, sub, inner_end
+                ));
+                Some(res)
             }
             Pattern::OkPat(inner, _) => {
                 let tag = fb.tmp();
@@ -701,26 +718,39 @@ impl<'a> LlvmCodegen<'a> {
                 ));
                 let is_ok = fb.tmp();
                 fb.emit(format!("{} = icmp eq i8 {}, 0", is_ok, tag));
-                if matches!(inner.as_ref(), Pattern::Wildcard(_) | Pattern::Ident(_, _)) {
-                    Some(is_ok)
-                } else if let IrType::Result(ok_ty, _) = ty {
-                    let payload = fb.tmp();
-                    fb.emit(format!(
-                        "{} = extractvalue {} {}, 1",
-                        payload,
-                        ty.llvm_val_ty(),
-                        val
-                    ));
-                    if let Some(sub) = self.emit_pattern_check(fb, inner, &payload, ok_ty) {
-                        let both = fb.tmp();
-                        fb.emit(format!("{} = and i1 {}, {}", both, is_ok, sub));
-                        Some(both)
-                    } else {
-                        Some(is_ok)
-                    }
-                } else {
-                    Some(is_ok)
+                if !pattern_needs_check(inner) {
+                    return Some(is_ok);
                 }
+                let IrType::Result(ok_ty, _) = ty else {
+                    return Some(is_ok);
+                };
+                let false_pred = fb.current_block.clone();
+                let inner_lbl = fb.label("pat.ok");
+                let done_lbl = fb.label("pat.done");
+                fb.emit(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    is_ok, inner_lbl, done_lbl
+                ));
+                fb.start_block(&inner_lbl);
+                let payload = fb.tmp();
+                fb.emit(format!(
+                    "{} = extractvalue {} {}, 1",
+                    payload,
+                    ty.llvm_val_ty(),
+                    val
+                ));
+                let sub = self
+                    .emit_pattern_check(fb, inner, &payload, ok_ty)
+                    .unwrap_or_else(|| "true".to_string());
+                let inner_end = fb.current_block.clone();
+                fb.emit(format!("br label %{}", done_lbl));
+                fb.start_block(&done_lbl);
+                let res = fb.tmp();
+                fb.emit(format!(
+                    "{} = phi i1 [ false, %{} ], [ {}, %{} ]",
+                    res, false_pred, sub, inner_end
+                ));
+                Some(res)
             }
             Pattern::ErrPat(inner, _) => {
                 let tag = fb.tmp();
@@ -732,26 +762,39 @@ impl<'a> LlvmCodegen<'a> {
                 ));
                 let is_err = fb.tmp();
                 fb.emit(format!("{} = icmp eq i8 {}, 1", is_err, tag));
-                if matches!(inner.as_ref(), Pattern::Wildcard(_) | Pattern::Ident(_, _)) {
-                    Some(is_err)
-                } else if let IrType::Result(_, err_ty) = ty {
-                    let payload = fb.tmp();
-                    fb.emit(format!(
-                        "{} = extractvalue {} {}, 2",
-                        payload,
-                        ty.llvm_val_ty(),
-                        val
-                    ));
-                    if let Some(sub) = self.emit_pattern_check(fb, inner, &payload, err_ty) {
-                        let both = fb.tmp();
-                        fb.emit(format!("{} = and i1 {}, {}", both, is_err, sub));
-                        Some(both)
-                    } else {
-                        Some(is_err)
-                    }
-                } else {
-                    Some(is_err)
+                if !pattern_needs_check(inner) {
+                    return Some(is_err);
                 }
+                let IrType::Result(_, err_ty) = ty else {
+                    return Some(is_err);
+                };
+                let false_pred = fb.current_block.clone();
+                let inner_lbl = fb.label("pat.err");
+                let done_lbl = fb.label("pat.done");
+                fb.emit(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    is_err, inner_lbl, done_lbl
+                ));
+                fb.start_block(&inner_lbl);
+                let payload = fb.tmp();
+                fb.emit(format!(
+                    "{} = extractvalue {} {}, 2",
+                    payload,
+                    ty.llvm_val_ty(),
+                    val
+                ));
+                let sub = self
+                    .emit_pattern_check(fb, inner, &payload, err_ty)
+                    .unwrap_or_else(|| "true".to_string());
+                let inner_end = fb.current_block.clone();
+                fb.emit(format!("br label %{}", done_lbl));
+                fb.start_block(&done_lbl);
+                let res = fb.tmp();
+                fb.emit(format!(
+                    "{} = phi i1 [ false, %{} ], [ {}, %{} ]",
+                    res, false_pred, sub, inner_end
+                ));
+                Some(res)
             }
             Pattern::Variant {
                 enum_name,
@@ -769,45 +812,71 @@ impl<'a> LlvmCodegen<'a> {
                     .get(&ekey)
                     .and_then(|el| el.variants.get(variant))
                     .cloned()?;
+                let elty = ty.llvm_val_ty();
                 let tag = fb.tmp();
+                fb.emit(format!("{} = extractvalue {} {}, 0", tag, elty, val));
+                let tag_ok = fb.tmp();
+                fb.emit(format!("{} = icmp eq i32 {}, {}", tag_ok, tag, vl.tag));
+                let checked: Vec<(usize, &Pattern, &IrType)> = args
+                    .iter()
+                    .zip(vl.field_types.iter())
+                    .enumerate()
+                    .filter(|(_, (sub_pat, _))| pattern_needs_check(sub_pat))
+                    .map(|(i, (sub_pat, fty))| (i, sub_pat, fty))
+                    .collect();
+                if checked.is_empty() {
+                    return Some(tag_ok);
+                }
+                let mut false_preds = vec![fb.current_block.clone()];
+                let inner_lbl = fb.label("pat.var");
+                let done_lbl = fb.label("pat.done");
                 fb.emit(format!(
-                    "{} = extractvalue {} {}, 0",
-                    tag,
-                    ty.llvm_val_ty(),
-                    val
+                    "br i1 {}, label %{}, label %{}",
+                    tag_ok, inner_lbl, done_lbl
                 ));
-                let mut cond = fb.tmp();
-                fb.emit(format!("{} = icmp eq i32 {}, {}", cond, tag, vl.tag));
-                if let Some(slot_idx) = vl.tuple_slot {
-                    let has_subcheck = args
-                        .iter()
-                        .any(|a| !matches!(a, Pattern::Wildcard(_) | Pattern::Ident(_, _)));
-                    if has_subcheck {
-                        let tup = fb.tmp();
+                fb.start_block(&inner_lbl);
+                let slot = fb.alloca("pat_enum", &elty);
+                fb.emit(format!("store {} {}, ptr {}", elty, val, slot));
+                let pay_ptr = fb.tmp();
+                fb.emit(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                    pay_ptr, elty, slot
+                ));
+                let tup_lty = vl.payload_llvm_ty();
+                for (pos, (i, sub_pat, fty)) in checked.iter().enumerate() {
+                    let fp = fb.tmp();
+                    let fv = fb.tmp();
+                    fb.emit(format!(
+                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                        fp, tup_lty, pay_ptr, i
+                    ));
+                    fb.emit(format!("{} = load {}, ptr {}", fv, fty.llvm_val_ty(), fp));
+                    let sc = self
+                        .emit_pattern_check(fb, sub_pat, &fv, fty)
+                        .unwrap_or_else(|| "true".to_string());
+                    if pos + 1 < checked.len() {
+                        false_preds.push(fb.current_block.clone());
+                        let next_lbl = fb.label("pat.field");
                         fb.emit(format!(
-                            "{} = extractvalue {} {}, {}",
-                            tup,
-                            ty.llvm_val_ty(),
-                            val,
-                            slot_idx
+                            "br i1 {}, label %{}, label %{}",
+                            sc, next_lbl, done_lbl
                         ));
-                        let inner_tys: Vec<String> =
-                            vl.field_types.iter().map(IrType::llvm_val_ty).collect();
-                        let tup_lty = format!("{{ {} }}", inner_tys.join(", "));
-                        for (i, (sub_pat, fty)) in
-                            args.iter().zip(vl.field_types.iter()).enumerate()
-                        {
-                            let fv = fb.tmp();
-                            fb.emit(format!("{} = extractvalue {} {}, {}", fv, tup_lty, tup, i));
-                            if let Some(sc) = self.emit_pattern_check(fb, sub_pat, &fv, fty) {
-                                let both = fb.tmp();
-                                fb.emit(format!("{} = and i1 {}, {}", both, cond, sc));
-                                cond = both;
-                            }
-                        }
+                        fb.start_block(&next_lbl);
+                    } else {
+                        let last_pred = fb.current_block.clone();
+                        fb.emit(format!("br label %{}", done_lbl));
+                        fb.start_block(&done_lbl);
+                        let mut incoming: Vec<String> = false_preds
+                            .iter()
+                            .map(|p| format!("[ false, %{} ]", p))
+                            .collect();
+                        incoming.push(format!("[ {}, %{} ]", sc, last_pred));
+                        let res = fb.tmp();
+                        fb.emit(format!("{} = phi i1 {}", res, incoming.join(", ")));
+                        return Some(res);
                     }
                 }
-                Some(cond)
+                unreachable!()
             }
             Pattern::Int(lit, _) => {
                 let cmp = fb.tmp();
@@ -910,22 +979,25 @@ impl<'a> LlvmCodegen<'a> {
                     .get(&ekey)
                     .and_then(|el| el.variants.get(variant))
                     .cloned()
-                    && let Some(slot_idx) = vl.tuple_slot
+                    && vl.has_payload()
                 {
-                    let tup = fb.tmp();
+                    let elty = ty.llvm_val_ty();
+                    let slot = fb.alloca("bind_enum", &elty);
+                    fb.emit(format!("store {} {}, ptr {}", elty, val, slot));
+                    let pay_ptr = fb.tmp();
                     fb.emit(format!(
-                        "{} = extractvalue {} {}, {}",
-                        tup,
-                        ty.llvm_val_ty(),
-                        val,
-                        slot_idx
+                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                        pay_ptr, elty, slot
                     ));
-                    let inner_tys: Vec<String> =
-                        vl.field_types.iter().map(IrType::llvm_val_ty).collect();
-                    let tup_lty = format!("{{ {} }}", inner_tys.join(", "));
+                    let tup_lty = vl.payload_llvm_ty();
                     for (i, (sub_pat, fty)) in args.iter().zip(vl.field_types.iter()).enumerate() {
+                        let fp = fb.tmp();
                         let fv = fb.tmp();
-                        fb.emit(format!("{} = extractvalue {} {}, {}", fv, tup_lty, tup, i));
+                        fb.emit(format!(
+                            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                            fp, tup_lty, pay_ptr, i
+                        ));
+                        fb.emit(format!("{} = load {}, ptr {}", fv, fty.llvm_val_ty(), fp));
                         self.bind_pattern_llvm(fb, sub_pat, &fv, fty, owns);
                     }
                 }
@@ -1071,5 +1143,40 @@ impl<'a> LlvmCodegen<'a> {
         fb.emit("unreachable".to_string());
         fb.terminated = true;
         fb.start_block(&ok_lbl);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nested_patterns_short_circuit_on_tag_before_reading_payload() {
+        let out = crate::compile_to_llvm_ir(
+            "pat.ms",
+            r#"enum V { Num(i64), Text(str) }
+fn classify(v: V, o: str?) -> i32 {
+    match o {
+        some("hit") => return 1
+        _ => {}
+    }
+    match v {
+        V.Text("hi") => return 2
+        V.Num(7) => return 3
+        _ => return 0
+    }
+}
+fn main() { let _ = classify(V.Num(7), none) }"#,
+        );
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let ir = out.llvm_ir.unwrap();
+        let body = ir
+            .split_once("define i32 @minst_fn_classify(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(body.contains("pat.some."));
+        assert!(body.contains("pat.var."));
+        assert!(body.contains("phi i1 [ false, %"));
     }
 }

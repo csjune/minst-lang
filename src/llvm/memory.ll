@@ -12,9 +12,12 @@
 @mc.entries = internal global i64 0
 @mc.serial = internal global i64 0
 @mc.threads = internal global ptr null
+@mc.thread_cache = internal global [64 x ptr] zeroinitializer, align 8
 @mc.lock = internal global i32 0, align 4
 
 declare i64 @lml_thread_current_id()
+declare void @lml_cpu_relax() nounwind
+declare void @lml_thread_yield() nounwind
 
 @mc.msg.default = private constant [10 x i8] c"<runtime>\00"
 @mc.msg.leak = private constant [44 x i8] c"memory error[M001]: live allocation at exit\00"
@@ -32,11 +35,25 @@ declare i64 @lml_thread_current_id()
 ; well as the per-thread site table (Zero-CRT workers have no platform TLS).
 define internal void @mc.enter() nounwind {
 entry:
-  br label %spin
-spin:
+  br label %try
+try:
+  %count = phi i32 [ 0, %entry ], [ %next, %relax ], [ 0, %yield ]
   %pair = cmpxchg ptr @mc.lock, i32 0, i32 1 acquire monotonic
   %ok = extractvalue { i32, i1 } %pair, 1
   br i1 %ok, label %done, label %spin
+spin:
+  %spins = phi i32 [ %count, %try ], [ %next, %relax ]
+  %tired = icmp uge i32 %spins, 64
+  br i1 %tired, label %yield, label %relax
+relax:
+  call void @lml_cpu_relax()
+  %next = add i32 %spins, 1
+  %cur = load atomic i32, ptr @mc.lock monotonic, align 4
+  %free = icmp eq i32 %cur, 0
+  br i1 %free, label %try, label %spin
+yield:
+  call void @lml_thread_yield()
+  br label %try
 done:
   ret void
 }
@@ -58,16 +75,27 @@ entry:
 define internal ptr @mc.thread.site() nounwind {
 entry:
   %tid = call i64 @lml_thread_current_id()
+  %mix = mul i64 %tid, -7046029254386353131
+  %idx = lshr i64 %mix, 58
+  %cache_slot = getelementptr [64 x ptr], ptr @mc.thread_cache, i64 0, i64 %idx
+  %cached = load ptr, ptr %cache_slot, align 8
+  %has_cached = icmp ne ptr %cached, null
+  br i1 %has_cached, label %check_cache, label %miss
+check_cache:
+  %cached_id = load i64, ptr %cached
+  %cache_hit = icmp eq i64 %tid, %cached_id
+  br i1 %cache_hit, label %found, label %miss
+miss:
   %head = load ptr, ptr @mc.threads
   br label %loop
 loop:
-  %node = phi ptr [ %head, %entry ], [ %next, %advance ]
+  %node = phi ptr [ %head, %miss ], [ %next, %advance ]
   %missing = icmp eq ptr %node, null
   br i1 %missing, label %create, label %inspect
 inspect:
   %id = load i64, ptr %node
   %hit = icmp eq i64 %tid, %id
-  br i1 %hit, label %found, label %advance
+  br i1 %hit, label %update_cache, label %advance
 advance:
   %link = getelementptr %mc.thread, ptr %node, i32 0, i32 2
   %next = load ptr, ptr %link
@@ -79,9 +107,13 @@ create:
   %t2 = insertvalue %mc.thread %t1, ptr %head, 2
   store %mc.thread %t2, ptr %fresh
   store ptr %fresh, ptr @mc.threads
+  br label %update_cache
+update_cache:
+  %resolved = phi ptr [ %node, %inspect ], [ %fresh, %create ]
+  store ptr %resolved, ptr %cache_slot, align 8
   br label %found
 found:
-  %record = phi ptr [ %node, %inspect ], [ %fresh, %create ]
+  %record = phi ptr [ %cached, %check_cache ], [ %resolved, %update_cache ]
   %slot = getelementptr %mc.thread, ptr %record, i32 0, i32 1
   ret ptr %slot
 }
@@ -625,6 +657,7 @@ free_thread:
   br label %cleanup
 done:
   store ptr null, ptr @mc.threads
+  call ptr @memset(ptr @mc.thread_cache, i32 0, i64 512)
   call void @mc.leave()
   ret void
 }

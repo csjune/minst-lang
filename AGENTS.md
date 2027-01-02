@@ -36,8 +36,15 @@ Before working on minst, check the actual `lml`, `lml-std`, and `lml-ext` checko
 - Requires LLVM 23 toolchain (`clang-23`, `opt-23`, `ld.lld-23`, `llvm-readobj-23`), `lml`, and `lml-std` (`LML_BIN` / `LML_STD_DIR` or default paths) for Zero-CRT native compilation tests.
 - Any syntax, stdlib, or lowering change MUST update:
   1. `docs/spec.md`, `docs/ai-spec.md` (keeping `< 4000` bytes), and `docs/std-spec.md`
-  2. Unit & end-to-end integration tests in `tests/integration.rs` (including `opt-23 -passes=verify`, `lml lint`, Zero-CRT `lml build`, binary execution, and RAII zero-leak checks)
+  2. Unit & end-to-end integration tests in `tests/integration/` (including `opt-23 -passes=verify`, `lml lint`, Zero-CRT `lml build`, binary execution, and RAII zero-leak checks)
   3. Examples in `examples/` if affected.
+
+## Intentional Design Invariants (Do Not Revert Without Approval)
+
+- **Float map keys vs IEEE `==`**: `Map` key hashing and probing canonicalize `-0.0` to `+0.0` and treat all `NaN` payloads as equal (including inside compound keys) to preserve map invariants, while ordinary `f32`/`f64` `==` / `!=` strictly follow IEEE 754 (`NaN != NaN`).
+- **Private OS handles**: `std.fs.File.fd` and `std.net.TcpStream.fd` stay private (matching `TcpListener`, `AtomicI64`, `Window`, `Playback`) so safe code cannot forge or double-close OS file descriptors.
+- **Tagged-union `enum` + short-circuit pattern checks**: `enum` values use aligned tagged-union layouts (`{ i32, [N x i64/i32/i16/i8] }`); every nested pattern check (`SomePat`, `OkPat`, `ErrPat`, `Variant`) MUST branch on the tag before reading or testing inner payloads.
+- **Reserved external symbols**: user `extern fn` declarations reject runtime-reserved prefixes (`minst_main`, `__minst_`, `minst_fn_`, `minst_mod_`, `minst_m_`, `minst.`, `minst_g.`, `mc.`, `test.`), while `lml_*` remains allowed as the documented `lml-std`/`lml-ext` FFI namespace.
 
 ## Compiler Pipeline
 

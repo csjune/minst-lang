@@ -62,6 +62,62 @@ impl<'a> LlvmCodegen<'a> {
         }
     }
 
+    pub(super) fn contains_enum(&self, ty: &IrType, target: &str) -> bool {
+        let mut visited = HashSet::new();
+        self.contains_enum_rec(ty, target, &mut visited)
+    }
+
+    fn contains_enum_rec(&self, ty: &IrType, target: &str, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            IrType::Enum(name) if name == target => true,
+            IrType::Unit
+            | IrType::Bool
+            | IrType::Char
+            | IrType::Int(_)
+            | IrType::Float(_)
+            | IrType::Str => false,
+            IrType::List(inner) | IrType::Option(inner) => {
+                self.contains_enum_rec(inner, target, visited)
+            }
+            IrType::Map(k, v) | IrType::Result(k, v) => {
+                self.contains_enum_rec(k, target, visited)
+                    || self.contains_enum_rec(v, target, visited)
+            }
+            IrType::Struct(name) => {
+                if !visited.insert(format!("S:{name}")) {
+                    return false;
+                }
+                self.struct_layouts.get(name).is_some_and(|l| {
+                    l.field_types
+                        .iter()
+                        .any(|(_, fty)| self.contains_enum_rec(fty, target, visited))
+                })
+            }
+            IrType::Enum(name) => {
+                if !visited.insert(format!("E:{name}")) {
+                    return false;
+                }
+                self.enum_layouts.get(name).is_some_and(|el| {
+                    el.variants.values().any(|vl| {
+                        vl.field_types
+                            .iter()
+                            .any(|fty| self.contains_enum_rec(fty, target, visited))
+                    })
+                })
+            }
+        }
+    }
+
+    pub(super) fn is_recursive_enum(&self, ename: &str) -> bool {
+        self.enum_layouts.get(ename).is_some_and(|el| {
+            el.variants.values().any(|vl| {
+                vl.field_types
+                    .iter()
+                    .any(|fty| self.contains_enum(fty, ename))
+            })
+        })
+    }
+
     pub(super) fn needs_drop(&self, ty: &IrType) -> bool {
         self.needs_deep_copy(ty) || self.has_custom_drop(ty)
     }
@@ -138,13 +194,24 @@ impl<'a> LlvmCodegen<'a> {
         self.emit_drop_val(fb, v, ty);
     }
 
+    fn emit_drop_owned_entry(&mut self, fb: &mut FnBuilder, entry: ScopeOwned) {
+        match entry {
+            ScopeOwned::Slot(ptr, ty, flag) => {
+                self.emit_drop_slot_flagged(fb, &ptr, &ty, flag.as_deref());
+            }
+            ScopeOwned::ByteBuf(ptr) => {
+                fb.emit(format!("call void @lml_buf_free(ptr {})", ptr));
+            }
+        }
+    }
+
     pub(super) fn emit_drop_top_scope(&mut self, fb: &mut FnBuilder) {
         if fb.terminated {
             return;
         }
         if let Some(owned) = fb.scope_owned.last().cloned() {
-            for (ptr, ty, flag) in owned.into_iter().rev() {
-                self.emit_drop_slot_flagged(fb, &ptr, &ty, flag.as_deref());
+            for entry in owned.into_iter().rev() {
+                self.emit_drop_owned_entry(fb, entry);
             }
         }
     }
@@ -153,15 +220,14 @@ impl<'a> LlvmCodegen<'a> {
         if fb.terminated {
             return;
         }
-        let scopes_to_drop: Vec<Vec<(String, IrType, Option<String>)>> =
-            if min_depth < fb.scope_owned.len() {
-                fb.scope_owned[min_depth..].to_vec()
-            } else {
-                Vec::new()
-            };
+        let scopes_to_drop: Vec<Vec<ScopeOwned>> = if min_depth < fb.scope_owned.len() {
+            fb.scope_owned[min_depth..].to_vec()
+        } else {
+            Vec::new()
+        };
         for scope in scopes_to_drop.into_iter().rev() {
-            for (ptr, ty, flag) in scope.into_iter().rev() {
-                self.emit_drop_slot_flagged(fb, &ptr, &ty, flag.as_deref());
+            for entry in scope.into_iter().rev() {
+                self.emit_drop_owned_entry(fb, entry);
             }
         }
     }
@@ -447,51 +513,11 @@ impl<'a> LlvmCodegen<'a> {
                 fb.terminated = true;
             }
             IrType::Enum(ename) => {
-                let tag = fb.tmp();
-                fb.emit(format!("{} = extractvalue {} %src, 0", tag, lty));
-                if let Some(el) = self.enum_layouts.get(ename).cloned() {
-                    for vname in &el.variant_order {
-                        if let Some(vl) = el.variants.get(vname) {
-                            let Some(slot_idx) = vl.tuple_slot else {
-                                continue;
-                            };
-                            if !vl.field_types.iter().any(|f| self.needs_drop(f)) {
-                                continue;
-                            }
-                            let matched = fb.tmp();
-                            fb.emit(format!("{} = icmp eq i32 {}, {}", matched, tag, vl.tag));
-                            let hit_lbl = fb.label("drop.var");
-                            let next_lbl = fb.label("drop.next");
-                            fb.emit(format!(
-                                "br i1 {}, label %{}, label %{}",
-                                matched, hit_lbl, next_lbl
-                            ));
-
-                            fb.start_block(&hit_lbl);
-                            let inner_tys: Vec<String> =
-                                vl.field_types.iter().map(IrType::llvm_val_ty).collect();
-                            let tup_lty = format!("{{ {} }}", inner_tys.join(", "));
-                            let tup = fb.tmp();
-                            fb.emit(format!("{} = extractvalue {} %src, {}", tup, lty, slot_idx));
-                            for (fi, fty) in vl.field_types.iter().enumerate().rev() {
-                                if self.needs_drop(fty) {
-                                    let fv = fb.tmp();
-                                    fb.emit(format!(
-                                        "{} = extractvalue {} {}, {}",
-                                        fv, tup_lty, tup, fi
-                                    ));
-                                    self.emit_drop_val(&mut fb, fv, fty);
-                                }
-                            }
-                            fb.emit("ret void".to_string());
-                            fb.terminated = true;
-
-                            fb.start_block(&next_lbl);
-                        }
-                    }
+                if self.is_recursive_enum(ename) {
+                    self.emit_recursive_enum_dropper(&mut fb, ename, &lty);
+                } else {
+                    self.emit_flat_enum_dropper(&mut fb, ename, &lty);
                 }
-                fb.emit("ret void".to_string());
-                fb.terminated = true;
             }
             _ => {
                 fb.emit("ret void".to_string());
@@ -500,5 +526,683 @@ impl<'a> LlvmCodegen<'a> {
         }
 
         self.finish_function(format!("define void @{}({} %src) nounwind", sym, lty), &fb);
+    }
+
+    fn emit_flat_enum_dropper(&mut self, fb: &mut FnBuilder, ename: &str, lty: &str) {
+        let tag = fb.tmp();
+        fb.emit(format!("{} = extractvalue {} %src, 0", tag, lty));
+        if let Some(el) = self.enum_layouts.get(ename).cloned() {
+            let drop_variants: Vec<_> = el
+                .variant_order
+                .iter()
+                .filter_map(|vname| el.variants.get(vname))
+                .filter(|vl| vl.has_payload() && vl.field_types.iter().any(|f| self.needs_drop(f)))
+                .cloned()
+                .collect();
+            if !drop_variants.is_empty() {
+                let src_slot = fb.alloca("drop_enum", lty);
+                fb.emit(format!("store {} %src, ptr {}", lty, src_slot));
+                let pay_ptr = fb.tmp();
+                fb.emit(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                    pay_ptr, lty, src_slot
+                ));
+                let done_lbl = fb.label("drop.done");
+                let mut cases = Vec::with_capacity(drop_variants.len());
+                let mut var_labels = Vec::with_capacity(drop_variants.len());
+                for vl in &drop_variants {
+                    let lbl = fb.label("drop.var");
+                    cases.push(format!("i32 {}, label %{}", vl.tag, lbl));
+                    var_labels.push(lbl);
+                }
+                fb.emit(format!(
+                    "switch i32 {}, label %{} [ {} ]",
+                    tag,
+                    done_lbl,
+                    cases.join(" ")
+                ));
+                for (vl, hit_lbl) in drop_variants.iter().zip(var_labels) {
+                    fb.start_block(&hit_lbl);
+                    let tup_lty = vl.payload_llvm_ty();
+                    for (fi, fty) in vl.field_types.iter().enumerate().rev() {
+                        if self.needs_drop(fty) {
+                            let fp = fb.tmp();
+                            let fv = fb.tmp();
+                            fb.emit(format!(
+                                "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                                fp, tup_lty, pay_ptr, fi
+                            ));
+                            fb.emit(format!("{} = load {}, ptr {}", fv, fty.llvm_val_ty(), fp));
+                            self.emit_drop_val(fb, fv, fty);
+                        }
+                    }
+                    fb.emit("ret void".to_string());
+                    fb.terminated = true;
+                }
+                fb.start_block(&done_lbl);
+            }
+        }
+        fb.emit("ret void".to_string());
+        fb.terminated = true;
+    }
+
+    fn ensure_drop_wl_push(&mut self, ename: &str, lty: &str) -> String {
+        let mangle = IrType::Enum(ename.to_string()).mangle();
+        let push_sym = format!("__minst_drop_wl_push_{}", mangle);
+        let ir = format!(
+            r#"define internal void @{push_sym}(ptr %wl_slot, ptr %item_ptr) nounwind {{
+entry:
+  %wl = load %MinstList, ptr %wl_slot
+  %data = extractvalue %MinstList %wl, 0
+  %len = extractvalue %MinstList %wl, 1
+  %cap = extractvalue %MinstList %wl, 2
+  %need_grow = icmp sge i64 %len, %cap
+  br i1 %need_grow, label %grow, label %store
+grow:
+  %is_zero = icmp eq i64 %cap, 0
+  %dbl = call i64 @__minst_size_mul(i64 %cap, i64 2)
+  %ncap = select i1 %is_zero, i64 16, i64 %dbl
+  %szp = getelementptr {lty}, ptr null, i32 1
+  %stride = ptrtoint ptr %szp to i64
+  %bytes = call i64 @__minst_size_mul(i64 %ncap, i64 %stride)
+  %ndata = call ptr @lml_realloc(ptr %data, i64 %bytes)
+  %valid = call ptr @__minst_require_memory(ptr %ndata)
+  br label %store
+store:
+  %cur_data = phi ptr [ %data, %entry ], [ %valid, %grow ]
+  %cur_cap = phi i64 [ %cap, %entry ], [ %ncap, %grow ]
+  %dst = getelementptr inbounds {lty}, ptr %cur_data, i64 %len
+  %val = load {lty}, ptr %item_ptr
+  store {lty} %val, ptr %dst
+  %nlen = add i64 %len, 1
+  %u0 = insertvalue %MinstList zeroinitializer, ptr %cur_data, 0
+  %u1 = insertvalue %MinstList %u0, i64 %nlen, 1
+  %u2 = insertvalue %MinstList %u1, i64 %cur_cap, 2
+  store %MinstList %u2, ptr %wl_slot
+  ret void
+}}
+"#
+        );
+        self.ensure_helper(&push_sym, &ir);
+        push_sym
+    }
+
+    /// Iterative heap-worklist dropper so deeply nested recursive enums never
+    /// overflow the call stack.
+    fn emit_recursive_enum_dropper(&mut self, fb: &mut FnBuilder, ename: &str, lty: &str) {
+        let push_sym = self.ensure_drop_wl_push(ename, lty);
+        let cur_slot = fb.alloca("wl_cur", lty);
+        let tmp_slot = fb.alloca("wl_tmp", lty);
+        let wl_slot = fb.alloca("wl_buf", "%MinstList");
+        fb.emit(format!("store {} %src, ptr {}", lty, cur_slot));
+        fb.emit(format!("store %MinstList zeroinitializer, ptr {}", wl_slot));
+
+        let loop_lbl = fb.label("wl.loop");
+        let pop_lbl = fb.label("wl.pop");
+        let next_lbl = fb.label("wl.next");
+        let free_wl_lbl = fb.label("wl.free");
+        let done_lbl = fb.label("wl.done");
+
+        fb.emit(format!("br label %{}", loop_lbl));
+        fb.start_block(&loop_lbl);
+        let tag_ptr = fb.tmp();
+        let tag = fb.tmp();
+        fb.emit(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 0",
+            tag_ptr, lty, cur_slot
+        ));
+        fb.emit(format!("{} = load i32, ptr {}", tag, tag_ptr));
+
+        if let Some(el) = self.enum_layouts.get(ename).cloned() {
+            let drop_variants: Vec<_> = el
+                .variant_order
+                .iter()
+                .filter_map(|vname| el.variants.get(vname))
+                .filter(|vl| vl.has_payload() && vl.field_types.iter().any(|f| self.needs_drop(f)))
+                .cloned()
+                .collect();
+            if !drop_variants.is_empty() {
+                let pay_ptr = fb.tmp();
+                fb.emit(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                    pay_ptr, lty, cur_slot
+                ));
+                let mut cases = Vec::with_capacity(drop_variants.len());
+                let mut var_labels = Vec::with_capacity(drop_variants.len());
+                for vl in &drop_variants {
+                    let lbl = fb.label("wl.var");
+                    cases.push(format!("i32 {}, label %{}", vl.tag, lbl));
+                    var_labels.push(lbl);
+                }
+                fb.emit(format!(
+                    "switch i32 {}, label %{} [ {} ]",
+                    tag,
+                    pop_lbl,
+                    cases.join(" ")
+                ));
+
+                for (vl, hit_lbl) in drop_variants.iter().zip(var_labels) {
+                    fb.start_block(&hit_lbl);
+                    let tup_lty = vl.payload_llvm_ty();
+                    for (fi, fty) in vl.field_types.iter().enumerate().rev() {
+                        if self.needs_drop(fty) {
+                            let fp = fb.tmp();
+                            let fv = fb.tmp();
+                            fb.emit(format!(
+                                "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                                fp, tup_lty, pay_ptr, fi
+                            ));
+                            fb.emit(format!("{} = load {}, ptr {}", fv, fty.llvm_val_ty(), fp));
+                            let mut inline_enums = HashSet::from([ename.to_string()]);
+                            self.emit_drop_or_enqueue(
+                                fb,
+                                fv,
+                                fty,
+                                ename,
+                                &push_sym,
+                                &wl_slot,
+                                &tmp_slot,
+                                &mut inline_enums,
+                            );
+                        }
+                    }
+                    fb.emit(format!("br label %{}", pop_lbl));
+                }
+            } else {
+                fb.emit(format!("br label %{}", pop_lbl));
+            }
+        } else {
+            fb.emit(format!("br label %{}", pop_lbl));
+        }
+
+        fb.start_block(&pop_lbl);
+        let wl = fb.tmp();
+        let wl_len = fb.tmp();
+        let wl_empty = fb.tmp();
+        fb.emit(format!("{} = load %MinstList, ptr {}", wl, wl_slot));
+        fb.emit(format!("{} = extractvalue %MinstList {}, 1", wl_len, wl));
+        fb.emit(format!("{} = icmp eq i64 {}, 0", wl_empty, wl_len));
+        fb.emit(format!(
+            "br i1 {}, label %{}, label %{}",
+            wl_empty, free_wl_lbl, next_lbl
+        ));
+
+        fb.start_block(&next_lbl);
+        let wl_data = fb.tmp();
+        let new_len = fb.tmp();
+        let top_ptr = fb.tmp();
+        let top_val = fb.tmp();
+        let wl_upd = fb.tmp();
+        fb.emit(format!("{} = extractvalue %MinstList {}, 0", wl_data, wl));
+        fb.emit(format!("{} = sub i64 {}, 1", new_len, wl_len));
+        fb.emit(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i64 {}",
+            top_ptr, lty, wl_data, new_len
+        ));
+        fb.emit(format!("{} = load {}, ptr {}", top_val, lty, top_ptr));
+        fb.emit(format!("store {} {}, ptr {}", lty, top_val, cur_slot));
+        fb.emit(format!(
+            "{} = insertvalue %MinstList {}, i64 {}, 1",
+            wl_upd, wl, new_len
+        ));
+        fb.emit(format!("store %MinstList {}, ptr {}", wl_upd, wl_slot));
+        fb.emit(format!("br label %{}", loop_lbl));
+
+        fb.start_block(&free_wl_lbl);
+        let final_data = fb.tmp();
+        let has_data = fb.tmp();
+        let do_free_lbl = fb.label("wl.dofree");
+        fb.emit(format!(
+            "{} = extractvalue %MinstList {}, 0",
+            final_data, wl
+        ));
+        fb.emit(format!("{} = icmp ne ptr {}, null", has_data, final_data));
+        fb.emit(format!(
+            "br i1 {}, label %{}, label %{}",
+            has_data, do_free_lbl, done_lbl
+        ));
+
+        fb.start_block(&do_free_lbl);
+        fb.emit(format!("call void @lml_free(ptr {})", final_data));
+        fb.emit(format!("br label %{}", done_lbl));
+
+        fb.start_block(&done_lbl);
+        fb.emit("ret void".to_string());
+        fb.terminated = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_drop_or_enqueue(
+        &mut self,
+        fb: &mut FnBuilder,
+        val: String,
+        ty: &IrType,
+        target_enum: &str,
+        push_sym: &str,
+        wl_slot: &str,
+        tmp_slot: &str,
+        inline_enums: &mut HashSet<String>,
+    ) {
+        if !self.needs_drop(ty) {
+            return;
+        }
+        if !self.contains_enum(ty, target_enum) {
+            self.emit_drop_val(fb, val, ty);
+            return;
+        }
+        match ty {
+            IrType::Enum(e) if e == target_enum => {
+                fb.emit(format!(
+                    "store {} {}, ptr {}",
+                    ty.llvm_val_ty(),
+                    val,
+                    tmp_slot
+                ));
+                fb.emit(format!(
+                    "call void @{}(ptr {}, ptr {})",
+                    push_sym, wl_slot, tmp_slot
+                ));
+            }
+            IrType::List(elem_ty) => {
+                let data = fb.tmp();
+                let len = fb.tmp();
+                let is_null = fb.tmp();
+                fb.emit(format!("{} = extractvalue %MinstList {}, 0", data, val));
+                fb.emit(format!("{} = extractvalue %MinstList {}, 1", len, val));
+                fb.emit(format!("{} = icmp eq ptr {}, null", is_null, data));
+                let done_lbl = fb.label("wll.done");
+                let free_lbl = fb.label("wll.free");
+                fb.emit(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    is_null, done_lbl, free_lbl
+                ));
+
+                fb.start_block(&free_lbl);
+                let idx_slot = fb.alloca("wll_i", "i64");
+                fb.emit(format!("store i64 {}, ptr {}", len, idx_slot));
+                let cond_lbl = fb.label("wll.cond");
+                let body_lbl = fb.label("wll.body");
+                let end_loop = fb.label("wll.end");
+                fb.emit(format!("br label %{}", cond_lbl));
+
+                fb.start_block(&cond_lbl);
+                let cur = fb.tmp();
+                let more = fb.tmp();
+                fb.emit(format!("{} = load i64, ptr {}", cur, idx_slot));
+                fb.emit(format!("{} = icmp sgt i64 {}, 0", more, cur));
+                fb.emit(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    more, body_lbl, end_loop
+                ));
+
+                // Push in reverse order so LIFO worklist pops in 0..len order.
+                fb.start_block(&body_lbl);
+                let idx = fb.tmp();
+                let elty = elem_ty.llvm_val_ty();
+                let gep = fb.tmp();
+                fb.emit(format!("{} = sub i64 {}, 1", idx, cur));
+                fb.emit(format!("store i64 {}, ptr {}", idx, idx_slot));
+                fb.emit(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i64 {}",
+                    gep, elty, data, idx
+                ));
+                if matches!(elem_ty.as_ref(), IrType::Enum(e) if e == target_enum) {
+                    fb.emit(format!(
+                        "call void @{}(ptr {}, ptr {})",
+                        push_sym, wl_slot, gep
+                    ));
+                } else {
+                    let item = fb.tmp();
+                    fb.emit(format!("{} = load {}, ptr {}", item, elty, gep));
+                    self.emit_drop_or_enqueue(
+                        fb,
+                        item,
+                        elem_ty,
+                        target_enum,
+                        push_sym,
+                        wl_slot,
+                        tmp_slot,
+                        inline_enums,
+                    );
+                }
+                fb.emit(format!("br label %{}", cond_lbl));
+
+                fb.start_block(&end_loop);
+                fb.emit(format!("call void @__minst_free(ptr {})", data));
+                fb.emit(format!("br label %{}", done_lbl));
+
+                fb.start_block(&done_lbl);
+            }
+            IrType::Map(k_ty, v_ty) => {
+                let entries = fb.tmp();
+                let ent_len = fb.tmp();
+                let buckets = fb.tmp();
+                let ent_is_null = fb.tmp();
+                fb.emit(format!("{} = extractvalue %MinstMap {}, 0", entries, val));
+                fb.emit(format!("{} = extractvalue %MinstMap {}, 2", ent_len, val));
+                fb.emit(format!("{} = extractvalue %MinstMap {}, 4", buckets, val));
+                fb.emit(format!("{} = icmp eq ptr {}, null", ent_is_null, entries));
+                let free_bkts_lbl = fb.label("wlm.bkts");
+                let free_ent_lbl = fb.label("wlm.ent");
+                fb.emit(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    ent_is_null, free_bkts_lbl, free_ent_lbl
+                ));
+
+                fb.start_block(&free_ent_lbl);
+                let entry_lty = format!("{{ i8, {}, {} }}", k_ty.llvm_val_ty(), v_ty.llvm_val_ty());
+                let idx_slot = fb.alloca("wlm_i", "i64");
+                fb.emit(format!("store i64 0, ptr {}", idx_slot));
+                let cond_lbl = fb.label("wlm.cond");
+                let body_lbl = fb.label("wlm.body");
+                let live_lbl = fb.label("wlm.live");
+                let step_lbl = fb.label("wlm.step");
+                let end_loop = fb.label("wlm.end");
+                fb.emit(format!("br label %{}", cond_lbl));
+
+                fb.start_block(&cond_lbl);
+                let i = fb.tmp();
+                let more = fb.tmp();
+                fb.emit(format!("{} = load i64, ptr {}", i, idx_slot));
+                fb.emit(format!("{} = icmp slt i64 {}, {}", more, i, ent_len));
+                fb.emit(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    more, body_lbl, end_loop
+                ));
+
+                fb.start_block(&body_lbl);
+                let gep = fb.tmp();
+                let alive_p = fb.tmp();
+                let alive = fb.tmp();
+                let is_alive = fb.tmp();
+                fb.emit(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i64 {}",
+                    gep, entry_lty, entries, i
+                ));
+                fb.emit(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 0",
+                    alive_p, entry_lty, gep
+                ));
+                fb.emit(format!("{} = load i8, ptr {}", alive, alive_p));
+                fb.emit(format!("{} = icmp eq i8 {}, 1", is_alive, alive));
+                fb.emit(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    is_alive, live_lbl, step_lbl
+                ));
+
+                fb.start_block(&live_lbl);
+                if self.needs_drop(k_ty) {
+                    let kp = fb.tmp();
+                    fb.emit(format!(
+                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                        kp, entry_lty, gep
+                    ));
+                    if matches!(k_ty.as_ref(), IrType::Enum(e) if e == target_enum) {
+                        fb.emit(format!(
+                            "call void @{}(ptr {}, ptr {})",
+                            push_sym, wl_slot, kp
+                        ));
+                    } else {
+                        let kv = fb.tmp();
+                        fb.emit(format!("{} = load {}, ptr {}", kv, k_ty.llvm_val_ty(), kp));
+                        self.emit_drop_or_enqueue(
+                            fb,
+                            kv,
+                            k_ty,
+                            target_enum,
+                            push_sym,
+                            wl_slot,
+                            tmp_slot,
+                            inline_enums,
+                        );
+                    }
+                }
+                if self.needs_drop(v_ty) {
+                    let vp = fb.tmp();
+                    fb.emit(format!(
+                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 2",
+                        vp, entry_lty, gep
+                    ));
+                    if matches!(v_ty.as_ref(), IrType::Enum(e) if e == target_enum) {
+                        fb.emit(format!(
+                            "call void @{}(ptr {}, ptr {})",
+                            push_sym, wl_slot, vp
+                        ));
+                    } else {
+                        let vv = fb.tmp();
+                        fb.emit(format!("{} = load {}, ptr {}", vv, v_ty.llvm_val_ty(), vp));
+                        self.emit_drop_or_enqueue(
+                            fb,
+                            vv,
+                            v_ty,
+                            target_enum,
+                            push_sym,
+                            wl_slot,
+                            tmp_slot,
+                            inline_enums,
+                        );
+                    }
+                }
+                fb.emit(format!("br label %{}", step_lbl));
+
+                fb.start_block(&step_lbl);
+                let ni = fb.tmp();
+                fb.emit(format!("{} = add i64 {}, 1", ni, i));
+                fb.emit(format!("store i64 {}, ptr {}", ni, idx_slot));
+                fb.emit(format!("br label %{}", cond_lbl));
+
+                fb.start_block(&end_loop);
+                fb.emit(format!("call void @__minst_free(ptr {})", entries));
+                fb.emit(format!("br label %{}", free_bkts_lbl));
+
+                fb.start_block(&free_bkts_lbl);
+                fb.emit(format!("call void @__minst_free(ptr {})", buckets));
+            }
+            IrType::Option(inner) => {
+                let olty = ty.llvm_val_ty();
+                let tag = fb.tmp();
+                let is_some = fb.tmp();
+                fb.emit(format!("{} = extractvalue {} {}, 0", tag, olty, val));
+                fb.emit(format!("{} = icmp eq i8 {}, 1", is_some, tag));
+                let some_lbl = fb.label("wlo.some");
+                let done_lbl = fb.label("wlo.done");
+                fb.emit(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    is_some, some_lbl, done_lbl
+                ));
+
+                fb.start_block(&some_lbl);
+                let iv = fb.tmp();
+                fb.emit(format!("{} = extractvalue {} {}, 1", iv, olty, val));
+                self.emit_drop_or_enqueue(
+                    fb,
+                    iv,
+                    inner,
+                    target_enum,
+                    push_sym,
+                    wl_slot,
+                    tmp_slot,
+                    inline_enums,
+                );
+                fb.emit(format!("br label %{}", done_lbl));
+
+                fb.start_block(&done_lbl);
+            }
+            IrType::Result(ok, err) => {
+                let rlty = ty.llvm_val_ty();
+                let tag = fb.tmp();
+                let is_ok = fb.tmp();
+                fb.emit(format!("{} = extractvalue {} {}, 0", tag, rlty, val));
+                fb.emit(format!("{} = icmp eq i8 {}, 0", is_ok, tag));
+                let ok_lbl = fb.label("wlr.ok");
+                let err_lbl = fb.label("wlr.err");
+                let done_lbl = fb.label("wlr.done");
+                fb.emit(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    is_ok, ok_lbl, err_lbl
+                ));
+
+                fb.start_block(&ok_lbl);
+                if self.needs_drop(ok) {
+                    let ov = fb.tmp();
+                    fb.emit(format!("{} = extractvalue {} {}, 1", ov, rlty, val));
+                    self.emit_drop_or_enqueue(
+                        fb,
+                        ov,
+                        ok,
+                        target_enum,
+                        push_sym,
+                        wl_slot,
+                        tmp_slot,
+                        inline_enums,
+                    );
+                }
+                fb.emit(format!("br label %{}", done_lbl));
+
+                fb.start_block(&err_lbl);
+                if self.needs_drop(err) {
+                    let ev = fb.tmp();
+                    fb.emit(format!("{} = extractvalue {} {}, 2", ev, rlty, val));
+                    self.emit_drop_or_enqueue(
+                        fb,
+                        ev,
+                        err,
+                        target_enum,
+                        push_sym,
+                        wl_slot,
+                        tmp_slot,
+                        inline_enums,
+                    );
+                }
+                fb.emit(format!("br label %{}", done_lbl));
+
+                fb.start_block(&done_lbl);
+            }
+            IrType::Struct(sname) => {
+                let slty = ty.llvm_val_ty();
+                let mut cur_val = val;
+                if self.has_custom_drop_struct(sname) {
+                    let base = self
+                        .mono_type_base
+                        .get(sname)
+                        .cloned()
+                        .unwrap_or_else(|| sname.clone());
+                    let target_mod = self.type_owner_mod.get(&base).cloned().unwrap_or_default();
+                    let drop_decl = self
+                        .type_decls
+                        .get(&base)
+                        .and_then(|td| td.methods.iter().find(|m| m.name == "drop"))
+                        .cloned();
+                    if let Some(decl) = drop_decl {
+                        let drop_sym = if let Some(subst) = self.mono_type_subst.get(sname).cloned()
+                        {
+                            self.request_mono(&target_mod, &decl, Some(sname), subst)
+                        } else {
+                            mangle_method(sname, "drop")
+                        };
+                        let self_slot = fb.alloca("wls_self", &slty);
+                        fb.emit(format!("store {} {}, ptr {}", slty, cur_val, self_slot));
+                        fb.emit(format!("call void @{}(ptr {})", drop_sym, self_slot));
+                        let reloaded = fb.tmp();
+                        fb.emit(format!("{} = load {}, ptr {}", reloaded, slty, self_slot));
+                        cur_val = reloaded;
+                    }
+                }
+                let fields = self.struct_layouts[sname].field_types.clone();
+                for (i, (_, fty)) in fields.iter().enumerate().rev() {
+                    if self.needs_drop(fty) {
+                        let fv = fb.tmp();
+                        fb.emit(format!("{} = extractvalue {} {}, {}", fv, slty, cur_val, i));
+                        self.emit_drop_or_enqueue(
+                            fb,
+                            fv,
+                            fty,
+                            target_enum,
+                            push_sym,
+                            wl_slot,
+                            tmp_slot,
+                            inline_enums,
+                        );
+                    }
+                }
+            }
+            IrType::Enum(other) => {
+                if !inline_enums.insert(other.clone()) {
+                    self.emit_drop_val(fb, val, ty);
+                    return;
+                }
+                let elty = ty.llvm_val_ty();
+                let tag = fb.tmp();
+                fb.emit(format!("{} = extractvalue {} {}, 0", tag, elty, val));
+                if let Some(el) = self.enum_layouts.get(other).cloned() {
+                    let drop_variants: Vec<_> = el
+                        .variant_order
+                        .iter()
+                        .filter_map(|vname| el.variants.get(vname))
+                        .filter(|vl| {
+                            vl.has_payload() && vl.field_types.iter().any(|f| self.needs_drop(f))
+                        })
+                        .cloned()
+                        .collect();
+                    if !drop_variants.is_empty() {
+                        let slot = fb.alloca("wle_sub", &elty);
+                        fb.emit(format!("store {} {}, ptr {}", elty, val, slot));
+                        let pay_ptr = fb.tmp();
+                        fb.emit(format!(
+                            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                            pay_ptr, elty, slot
+                        ));
+                        let done_lbl = fb.label("wle.done");
+                        let mut cases = Vec::with_capacity(drop_variants.len());
+                        let mut var_labels = Vec::with_capacity(drop_variants.len());
+                        for vl in &drop_variants {
+                            let lbl = fb.label("wle.var");
+                            cases.push(format!("i32 {}, label %{}", vl.tag, lbl));
+                            var_labels.push(lbl);
+                        }
+                        fb.emit(format!(
+                            "switch i32 {}, label %{} [ {} ]",
+                            tag,
+                            done_lbl,
+                            cases.join(" ")
+                        ));
+                        for (vl, hit_lbl) in drop_variants.iter().zip(var_labels) {
+                            fb.start_block(&hit_lbl);
+                            let tup_lty = vl.payload_llvm_ty();
+                            for (fi, fty) in vl.field_types.iter().enumerate().rev() {
+                                if self.needs_drop(fty) {
+                                    let fp = fb.tmp();
+                                    let fv = fb.tmp();
+                                    fb.emit(format!(
+                                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                                        fp, tup_lty, pay_ptr, fi
+                                    ));
+                                    fb.emit(format!(
+                                        "{} = load {}, ptr {}",
+                                        fv,
+                                        fty.llvm_val_ty(),
+                                        fp
+                                    ));
+                                    self.emit_drop_or_enqueue(
+                                        fb,
+                                        fv,
+                                        fty,
+                                        target_enum,
+                                        push_sym,
+                                        wl_slot,
+                                        tmp_slot,
+                                        inline_enums,
+                                    );
+                                }
+                            }
+                            fb.emit(format!("br label %{}", done_lbl));
+                        }
+                        fb.start_block(&done_lbl);
+                    }
+                }
+                inline_enums.remove(other);
+            }
+            _ => self.emit_drop_val(fb, val, ty),
+        }
     }
 }

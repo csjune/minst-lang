@@ -28,7 +28,12 @@ pub fn sleep_ns(ns: i64) {
 }
 
 pub fn sleep_ms(ms: i64) {
-    if ms > 0 {
-        lml_time_sleep_ns(ms * 1000000)
+    if ms <= 0 {
+        return
     }
+    if ms > 9223372036854 {
+        lml_time_sleep_ns(9223372036854775807)
+        return
+    }
+    lml_time_sleep_ns(ms * 1000000)
 }

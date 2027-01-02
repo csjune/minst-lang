@@ -70,6 +70,8 @@ pub(crate) enum FormatHint {
     Shorthand(std::ops::Range<usize>),
 }
 
+const MAX_PARSE_DEPTH: usize = 128;
+
 pub struct Parser<'a> {
     angle_names: Arc<AngleNames>,
     pub(crate) imports: Vec<UseDecl>,
@@ -77,6 +79,8 @@ pub struct Parser<'a> {
     value_names: Vec<String>,
     pub(crate) ambiguous_members: HashMap<Span, (ExprId, String)>,
     next_expr: u32,
+    depth: usize,
+    depth_exceeded: bool,
     file: &'a str,
     tokens: Vec<Token>,
     pos: usize,
@@ -88,12 +92,17 @@ pub struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub fn new(file: &'a str, tokens: Vec<Token>) -> Self {
-        let mut parser = Self::with_names(file, tokens, Arc::default());
+        let mut parser = Self::with_names(file, tokens, Arc::default(), 0);
         parser.index_declarations();
         parser
     }
 
-    fn with_names(file: &'a str, mut tokens: Vec<Token>, angle_names: Arc<AngleNames>) -> Self {
+    fn with_names(
+        file: &'a str,
+        mut tokens: Vec<Token>,
+        angle_names: Arc<AngleNames>,
+        depth: usize,
+    ) -> Self {
         // Only the innermost delimiter controls newlines: a lambda block
         // inside an argument list still contains newline-terminated statements.
         let mut delimiters = Vec::new();
@@ -116,6 +125,8 @@ impl<'a> Parser<'a> {
             value_names: vec![],
             ambiguous_members: HashMap::new(),
             next_expr: 0,
+            depth,
+            depth_exceeded: false,
             file,
             tokens,
             pos: 0,
@@ -124,6 +135,22 @@ impl<'a> Parser<'a> {
             sites: None,
             diagnostics: Vec::new(),
         }
+    }
+
+    fn push_depth(&mut self, span: Span) -> bool {
+        if self.depth >= MAX_PARSE_DEPTH {
+            if !self.depth_exceeded {
+                self.depth_exceeded = true;
+                self.error(
+                    "E126",
+                    span,
+                    format!("maximum syntax nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+                );
+            }
+            return false;
+        }
+        self.depth += 1;
+        true
     }
 
     pub(crate) fn parse_format_hints(mut self) -> Result<Vec<FormatHint>, Vec<Diagnostic>> {
@@ -1091,6 +1118,15 @@ impl<'a> Parser<'a> {
 
     fn parse_type_expr(&mut self) -> Option<TypeExpr> {
         let start = self.peek().span;
+        if !self.push_depth(start) {
+            return None;
+        }
+        let result = self.parse_type_expr_inner(start);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_type_expr_inner(&mut self, start: Span) -> Option<TypeExpr> {
         let mut ty = match self.peek().kind.clone() {
             TokenKind::LBracket => {
                 self.advance();
@@ -1162,6 +1198,15 @@ impl<'a> Parser<'a> {
 
     fn parse_block_body(&mut self) -> Option<Block> {
         let start = self.expect(TokenKind::LBrace, "`{`")?.span;
+        if !self.push_depth(start) {
+            return None;
+        }
+        let result = self.parse_block_body_inner(start);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_block_body_inner(&mut self, start: Span) -> Option<Block> {
         self.skip_newlines();
         let mut stmts = Vec::new();
         while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
@@ -1324,6 +1369,15 @@ impl<'a> Parser<'a> {
 
     fn parse_if_stmt(&mut self) -> Option<Stmt> {
         let start = self.advance().span; // if
+        if !self.push_depth(start) {
+            return None;
+        }
+        let result = self.parse_if_stmt_inner(start);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_if_stmt_inner(&mut self, start: Span) -> Option<Stmt> {
         if matches!(self.peek().kind, TokenKind::Let) {
             let lspan = self.peek().span;
             self.error_hint(
@@ -1488,32 +1542,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pattern(&mut self) -> Option<Pattern> {
+        let span = self.peek().span;
+        if !self.push_depth(span) {
+            return None;
+        }
+        let result = self.parse_pattern_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_pattern_inner(&mut self) -> Option<Pattern> {
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::NoneKw => {
                 self.advance();
                 Some(Pattern::NonePat(tok.span))
             }
-            TokenKind::SomeKw => {
-                self.advance();
-                self.expect(TokenKind::LParen, "`(`")?;
-                let inner = self.parse_pattern()?;
-                self.expect(TokenKind::RParen, "`)`")?;
-                Some(Pattern::SomePat(Box::new(inner), tok.span))
-            }
-            TokenKind::OkKw => {
-                self.advance();
-                self.expect(TokenKind::LParen, "`(`")?;
-                let inner = self.parse_pattern()?;
-                self.expect(TokenKind::RParen, "`)`")?;
-                Some(Pattern::OkPat(Box::new(inner), tok.span))
-            }
-            TokenKind::ErrKw => {
-                self.advance();
-                self.expect(TokenKind::LParen, "`(`")?;
-                let inner = self.parse_pattern()?;
-                self.expect(TokenKind::RParen, "`)`")?;
-                Some(Pattern::ErrPat(Box::new(inner), tok.span))
+            TokenKind::SomeKw | TokenKind::OkKw | TokenKind::ErrKw => {
+                self.parse_wrapper_pattern(tok)
             }
             TokenKind::True => {
                 self.advance();
@@ -1527,6 +1573,37 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Some(Pattern::Int(v, tok.span))
             }
+            TokenKind::Minus | TokenKind::Char(_) | TokenKind::Str(_) | TokenKind::Ident(_) => {
+                self.parse_complex_pattern(tok)
+            }
+            _ => {
+                self.error(
+                    "E120",
+                    tok.span,
+                    format!("expected pattern, found {:?}", tok.kind),
+                );
+                None
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn parse_wrapper_pattern(&mut self, tok: Token) -> Option<Pattern> {
+        self.advance();
+        self.expect(TokenKind::LParen, "`(`")?;
+        let inner = self.parse_pattern()?;
+        self.expect(TokenKind::RParen, "`)`")?;
+        Some(match tok.kind {
+            TokenKind::SomeKw => Pattern::SomePat(Box::new(inner), tok.span),
+            TokenKind::OkKw => Pattern::OkPat(Box::new(inner), tok.span),
+            TokenKind::ErrKw => Pattern::ErrPat(Box::new(inner), tok.span),
+            _ => unreachable!(),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_complex_pattern(&mut self, tok: Token) -> Option<Pattern> {
+        match tok.kind {
             TokenKind::Minus => {
                 self.advance();
                 if let TokenKind::Int(mut v) = self.peek().kind.clone() {
@@ -1615,124 +1692,247 @@ impl<'a> Parser<'a> {
                     Some(Pattern::Ident(name, tok.span))
                 }
             }
-            _ => {
-                self.error(
-                    "E120",
-                    tok.span,
-                    format!("expected pattern, found {:?}", tok.kind),
-                );
-                None
-            }
+            _ => unreachable!(),
         }
+    }
+
+    fn is_binary_op(kind: &TokenKind) -> Option<(u8, BinaryOp)> {
+        Some(match kind {
+            TokenKind::Pipe => (1, BinaryOp::BitOr),
+            TokenKind::Caret => (2, BinaryOp::BitXor),
+            TokenKind::Amp => (3, BinaryOp::BitAnd),
+            TokenKind::Shl => (4, BinaryOp::Shl),
+            TokenKind::Shr => (4, BinaryOp::Shr),
+            TokenKind::Plus => (5, BinaryOp::Add),
+            TokenKind::Minus => (5, BinaryOp::Sub),
+            TokenKind::Star => (6, BinaryOp::Mul),
+            TokenKind::Slash => (6, BinaryOp::Div),
+            TokenKind::Percent => (6, BinaryOp::Mod),
+            _ => return None,
+        })
+    }
+
+    fn is_comparison_op(kind: &TokenKind) -> Option<BinaryOp> {
+        Some(match kind {
+            TokenKind::EqEq => BinaryOp::Eq,
+            TokenKind::BangEq => BinaryOp::Neq,
+            TokenKind::Lt => BinaryOp::Lt,
+            TokenKind::Le => BinaryOp::Le,
+            TokenKind::Gt => BinaryOp::Gt,
+            TokenKind::Ge => BinaryOp::Ge,
+            _ => return None,
+        })
+    }
+
+    fn at_pipe(&self) -> bool {
+        matches!(self.peek().kind, TokenKind::PipeGt)
+            || (matches!(self.peek().kind, TokenKind::Newline)
+                && matches!(self.peek_at(1).kind, TokenKind::PipeGt))
+    }
+
+    fn at_coalesce(&self) -> bool {
+        matches!(self.peek().kind, TokenKind::Coalesce)
+            || (matches!(self.peek().kind, TokenKind::Newline)
+                && matches!(self.peek_at(1).kind, TokenKind::Coalesce))
+    }
+
+    fn starts_infix(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::As
+                | TokenKind::AndAnd
+                | TokenKind::OrOr
+                | TokenKind::DotDot
+                | TokenKind::DotDotEq
+        ) || Self::is_binary_op(&self.peek().kind).is_some()
+            || Self::is_comparison_op(&self.peek().kind).is_some()
+            || self.at_pipe()
+            || self.at_coalesce()
     }
 
     fn parse_expr(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        self.parse_range(allow_struct_lit)
+        let span = self.peek().span;
+        if !self.push_depth(span) {
+            return None;
+        }
+        let result = self.parse_expr_left_corner(allow_struct_lit);
+        self.depth -= 1;
+        result
     }
 
-    fn parse_range(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let left = self.parse_or(allow_struct_lit)?;
-        match self.peek().kind {
-            TokenKind::DotDot | TokenKind::DotDotEq => {
-                let inclusive = matches!(self.peek().kind, TokenKind::DotDotEq);
-                let span = left.span();
-                self.advance();
-                self.skip_newlines();
-                let right = self.parse_or(allow_struct_lit)?;
-                Some(Expr::Range {
-                    start: Box::new(left),
-                    end: Box::new(right),
-                    inclusive,
+    fn parse_expr_left_corner(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        let expr = self.parse_term(allow_struct_lit)?;
+        if self.starts_infix() {
+            self.parse_infix_tails(expr, allow_struct_lit)
+        } else {
+            Some(expr)
+        }
+    }
+
+    #[inline(never)]
+    fn parse_infix_tails(&mut self, mut expr: Expr, allow_struct_lit: bool) -> Option<Expr> {
+        if matches!(self.peek().kind, TokenKind::As) {
+            expr = self.parse_cast_tail(expr)?;
+        }
+        if Self::is_binary_op(&self.peek().kind).is_some() {
+            expr = self.parse_binary_tail(expr, allow_struct_lit)?;
+        }
+        let (mut expr, pipe) = if self.at_pipe() {
+            self.parse_pipe_tail(expr, allow_struct_lit)?
+        } else {
+            (expr, None)
+        };
+        if self.at_coalesce() {
+            expr = self.parse_fallback_tail(expr, pipe, allow_struct_lit)?.0;
+        }
+        if Self::is_comparison_op(&self.peek().kind).is_some() {
+            expr = self.parse_equality_tail(expr, allow_struct_lit)?;
+        }
+        if matches!(self.peek().kind, TokenKind::AndAnd | TokenKind::OrOr) {
+            expr = self.parse_logical_tail(expr, allow_struct_lit)?;
+        }
+        if matches!(self.peek().kind, TokenKind::DotDot | TokenKind::DotDotEq) {
+            expr = self.parse_range_tail(expr, allow_struct_lit)?;
+        }
+        Some(expr)
+    }
+
+    #[inline(never)]
+    fn parse_range_tail(&mut self, left: Expr, allow_struct_lit: bool) -> Option<Expr> {
+        let inclusive = matches!(self.peek().kind, TokenKind::DotDotEq);
+        let span = left.span();
+        self.advance();
+        self.skip_newlines();
+        let right = self.parse_logical(allow_struct_lit)?;
+        Some(Expr::Range {
+            start: Box::new(left),
+            end: Box::new(right),
+            inclusive,
+            span: self.site(span),
+        })
+    }
+
+    fn parse_logical(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        let lhs = self.parse_equality(allow_struct_lit)?;
+        if matches!(self.peek().kind, TokenKind::AndAnd | TokenKind::OrOr) {
+            self.parse_logical_tail(lhs, allow_struct_lit)
+        } else {
+            Some(lhs)
+        }
+    }
+
+    #[inline(never)]
+    fn parse_logical_tail(&mut self, mut lhs: Expr, allow_struct_lit: bool) -> Option<Expr> {
+        let mut stack: Vec<(u8, BinaryOp, Expr, Span)> = Vec::new();
+        loop {
+            let (prec, op) = match self.peek().kind {
+                TokenKind::OrOr => (1u8, BinaryOp::Or),
+                TokenKind::AndAnd => (2u8, BinaryOp::And),
+                _ => break,
+            };
+            while stack.last().is_some_and(|(p, ..)| *p >= prec) {
+                let (_, prev_op, prev_lhs, span) = stack.pop().unwrap();
+                lhs = Expr::Binary {
+                    op: prev_op,
+                    left: Box::new(prev_lhs),
+                    right: Box::new(lhs),
                     span: self.site(span),
-                })
+                };
             }
-            _ => Some(left),
-        }
-    }
-
-    fn parse_or(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let mut left = self.parse_and(allow_struct_lit)?;
-        while matches!(self.peek().kind, TokenKind::OrOr) {
-            let span = left.span();
+            let span = lhs.span();
             self.advance();
             self.skip_newlines();
-            let right = self.parse_and(allow_struct_lit)?;
-            left = Expr::Binary {
-                op: BinaryOp::Or,
-                left: Box::new(left),
-                right: Box::new(right),
+            let rhs = self.parse_equality(allow_struct_lit)?;
+            stack.push((prec, op, lhs, span));
+            lhs = rhs;
+        }
+        while let Some((_, prev_op, prev_lhs, span)) = stack.pop() {
+            lhs = Expr::Binary {
+                op: prev_op,
+                left: Box::new(prev_lhs),
+                right: Box::new(lhs),
                 span: self.site(span),
             };
         }
-        Some(left)
-    }
-
-    fn parse_and(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let mut left = self.parse_equality(allow_struct_lit)?;
-        while matches!(self.peek().kind, TokenKind::AndAnd) {
-            let span = left.span();
-            self.advance();
-            self.skip_newlines();
-            let right = self.parse_equality(allow_struct_lit)?;
-            left = Expr::Binary {
-                op: BinaryOp::And,
-                left: Box::new(left),
-                right: Box::new(right),
-                span: self.site(span),
-            };
-        }
-        Some(left)
-    }
-
-    fn parse_fallback(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        self.parse_fallback_chain(allow_struct_lit)
-            .map(|(expr, _)| expr)
+        Some(lhs)
     }
 
     fn parse_fallback_chain(&mut self, allow_struct_lit: bool) -> Option<(Expr, Option<Span>)> {
-        let (left, pipe) = self.parse_pipe(allow_struct_lit)?;
-        if matches!(self.peek().kind, TokenKind::Newline)
-            && matches!(self.peek_at(1).kind, TokenKind::Coalesce)
-        {
-            self.advance();
+        let (first, first_pipe) = self.parse_pipe(allow_struct_lit)?;
+        if self.at_coalesce() {
+            self.parse_fallback_tail(first, first_pipe, allow_struct_lit)
+        } else {
+            Some((first, first_pipe))
         }
-        if !matches!(self.peek().kind, TokenKind::Coalesce) {
-            return Some((left, pipe));
+    }
+
+    #[inline(never)]
+    fn parse_fallback_tail(
+        &mut self,
+        first: Expr,
+        first_pipe: Option<Span>,
+        allow_struct_lit: bool,
+    ) -> Option<(Expr, Option<Span>)> {
+        let mut chain: Vec<(Expr, Span, Option<Span>)> = Vec::new();
+        let mut current = first;
+        let mut current_pipe = first_pipe;
+        loop {
+            if matches!(self.peek().kind, TokenKind::Newline)
+                && matches!(self.peek_at(1).kind, TokenKind::Coalesce)
+            {
+                self.advance();
+            }
+            if !matches!(self.peek().kind, TokenKind::Coalesce) {
+                break;
+            }
+            let span = self.advance().span;
+            if chain.len() + self.depth >= MAX_PARSE_DEPTH {
+                if !self.depth_exceeded {
+                    self.depth_exceeded = true;
+                    self.error(
+                        "E126",
+                        span,
+                        format!("maximum syntax nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+                    );
+                }
+                return None;
+            }
+            self.skip_newlines();
+            let (next_expr, next_pipe) = self.parse_pipe(allow_struct_lit)?;
+            chain.push((current, span, current_pipe));
+            current = next_expr;
+            current_pipe = next_pipe;
         }
-        let span = self.advance().span;
-        self.skip_newlines();
-        let (right, rhs_pipe) = self.parse_fallback_chain(allow_struct_lit)?;
-        Some((
-            Expr::Fallback {
+        let mut acc = current;
+        let mut acc_pipe = current_pipe;
+        while let Some((left, span, left_pipe)) = chain.pop() {
+            acc = Expr::Fallback {
                 input: Box::new(left),
-                default: Box::new(right),
+                default: Box::new(acc),
                 span: self.site(span),
-                rhs_pipe,
-            },
-            pipe,
-        ))
+                rhs_pipe: acc_pipe,
+            };
+            acc_pipe = left_pipe;
+        }
+        Some((acc, acc_pipe))
     }
 
     fn parse_equality(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let left = self.parse_fallback(allow_struct_lit)?;
-        let comparison = |kind: &TokenKind| {
-            Some(match kind {
-                TokenKind::EqEq => BinaryOp::Eq,
-                TokenKind::BangEq => BinaryOp::Neq,
-                TokenKind::Lt => BinaryOp::Lt,
-                TokenKind::Le => BinaryOp::Le,
-                TokenKind::Gt => BinaryOp::Gt,
-                TokenKind::Ge => BinaryOp::Ge,
-                _ => return None,
-            })
-        };
-        let Some(op) = comparison(&self.peek().kind) else {
-            return Some(left);
-        };
+        let (left, _) = self.parse_fallback_chain(allow_struct_lit)?;
+        if Self::is_comparison_op(&self.peek().kind).is_some() {
+            self.parse_equality_tail(left, allow_struct_lit)
+        } else {
+            Some(left)
+        }
+    }
+
+    #[inline(never)]
+    fn parse_equality_tail(&mut self, left: Expr, allow_struct_lit: bool) -> Option<Expr> {
+        let op = Self::is_comparison_op(&self.peek().kind)?;
         let span = self.advance().span;
         self.skip_newlines();
-        let right = self.parse_fallback(allow_struct_lit)?;
-        if comparison(&self.peek().kind).is_some() {
+        let (right, _) = self.parse_fallback_chain(allow_struct_lit)?;
+        if Self::is_comparison_op(&self.peek().kind).is_some() {
             self.error_hint(
                 "E125",
                 self.peek().span,
@@ -1750,8 +1950,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pipe(&mut self, allow_struct_lit: bool) -> Option<(Expr, Option<Span>)> {
+        let left = self.parse_binary_expr(allow_struct_lit)?;
+        if self.at_pipe() {
+            self.parse_pipe_tail(left, allow_struct_lit)
+        } else {
+            Some((left, None))
+        }
+    }
+
+    #[inline(never)]
+    fn parse_pipe_tail(
+        &mut self,
+        mut left: Expr,
+        allow_struct_lit: bool,
+    ) -> Option<(Expr, Option<Span>)> {
         let mut first_pipe = None;
-        let mut left = self.parse_bit_or(allow_struct_lit)?;
         loop {
             if matches!(self.peek().kind, TokenKind::Newline)
                 && matches!(self.peek_at(1).kind, TokenKind::PipeGt)
@@ -1786,7 +1999,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            let Some(rhs) = self.parse_bit_or(allow_struct_lit) else {
+            let Some(rhs) = self.parse_binary_expr(allow_struct_lit) else {
                 // Keep the outer, unfinished call useful before ')' is typed.
                 let end = self.peek().span.offset;
                 if let Some(call) = self.sites.as_mut().and_then(|s| s.calls.last_mut())
@@ -1803,77 +2016,44 @@ impl<'a> Parser<'a> {
         Some((left, first_pipe))
     }
 
-    fn parse_bit_or(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let mut left = self.parse_bit_xor(allow_struct_lit)?;
-        while matches!(self.peek().kind, TokenKind::Pipe) {
-            let span = left.span();
-            self.advance();
-            self.skip_newlines();
-            let right = self.parse_bit_xor(allow_struct_lit)?;
-            left = Expr::Binary {
-                op: BinaryOp::BitOr,
-                left: Box::new(left),
-                right: Box::new(right),
-                span: self.site(span),
-            };
+    fn parse_binary_expr(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        let lhs = self.parse_cast(allow_struct_lit)?;
+        if Self::is_binary_op(&self.peek().kind).is_some() {
+            self.parse_binary_tail(lhs, allow_struct_lit)
+        } else {
+            Some(lhs)
         }
-        Some(left)
     }
 
-    fn parse_bit_xor(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let mut left = self.parse_bit_and(allow_struct_lit)?;
-        while matches!(self.peek().kind, TokenKind::Caret) {
-            let span = left.span();
+    #[inline(never)]
+    fn parse_binary_tail(&mut self, mut lhs: Expr, allow_struct_lit: bool) -> Option<Expr> {
+        let mut stack: Vec<(u8, BinaryOp, Expr, Span)> = Vec::new();
+        while let Some((prec, op)) = Self::is_binary_op(&self.peek().kind) {
+            while stack.last().is_some_and(|(p, ..)| *p >= prec) {
+                let (_, prev_op, prev_lhs, span) = stack.pop().unwrap();
+                lhs = Expr::Binary {
+                    op: prev_op,
+                    left: Box::new(prev_lhs),
+                    right: Box::new(lhs),
+                    span: self.site(span),
+                };
+            }
+            let span = lhs.span();
             self.advance();
             self.skip_newlines();
-            let right = self.parse_bit_and(allow_struct_lit)?;
-            left = Expr::Binary {
-                op: BinaryOp::BitXor,
-                left: Box::new(left),
-                right: Box::new(right),
+            let rhs = self.parse_cast(allow_struct_lit)?;
+            stack.push((prec, op, lhs, span));
+            lhs = rhs;
+        }
+        while let Some((_, prev_op, prev_lhs, span)) = stack.pop() {
+            lhs = Expr::Binary {
+                op: prev_op,
+                left: Box::new(prev_lhs),
+                right: Box::new(lhs),
                 span: self.site(span),
             };
         }
-        Some(left)
-    }
-
-    fn parse_bit_and(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let mut left = self.parse_shift(allow_struct_lit)?;
-        while matches!(self.peek().kind, TokenKind::Amp) {
-            let span = left.span();
-            self.advance();
-            self.skip_newlines();
-            let right = self.parse_shift(allow_struct_lit)?;
-            left = Expr::Binary {
-                op: BinaryOp::BitAnd,
-                left: Box::new(left),
-                right: Box::new(right),
-                span: self.site(span),
-            };
-        }
-        Some(left)
-    }
-
-    fn parse_shift(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let mut left = self.parse_additive(allow_struct_lit)?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Shl => BinaryOp::Shl,
-                TokenKind::Shr => BinaryOp::Shr,
-                _ => break,
-            };
-            let span = left.span();
-            self.advance();
-            self.skip_newlines();
-            let right = self.parse_additive(allow_struct_lit)?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-                span: self.site(span),
-            };
-        }
-        Some(left)
+        Some(lhs)
     }
 
     fn apply_pipe(&mut self, left: Expr, rhs: Expr) -> Option<Expr> {
@@ -2015,53 +2195,17 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_additive(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let mut left = self.parse_multiplicative(allow_struct_lit)?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Plus => BinaryOp::Add,
-                TokenKind::Minus => BinaryOp::Sub,
-                _ => break,
-            };
-            let span = left.span();
-            self.advance();
-            self.skip_newlines();
-            let right = self.parse_multiplicative(allow_struct_lit)?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-                span: self.site(span),
-            };
-        }
-        Some(left)
-    }
-
-    fn parse_multiplicative(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let mut left = self.parse_cast(allow_struct_lit)?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Star => BinaryOp::Mul,
-                TokenKind::Slash => BinaryOp::Div,
-                TokenKind::Percent => BinaryOp::Mod,
-                _ => break,
-            };
-            let span = left.span();
-            self.advance();
-            self.skip_newlines();
-            let right = self.parse_cast(allow_struct_lit)?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-                span: self.site(span),
-            };
-        }
-        Some(left)
-    }
-
     fn parse_cast(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let mut expr = self.parse_unary(allow_struct_lit)?;
+        let expr = self.parse_term(allow_struct_lit)?;
+        if matches!(self.peek().kind, TokenKind::As) {
+            self.parse_cast_tail(expr)
+        } else {
+            Some(expr)
+        }
+    }
+
+    #[inline(never)]
+    fn parse_cast_tail(&mut self, mut expr: Expr) -> Option<Expr> {
         while matches!(self.peek().kind, TokenKind::As) {
             let span = self.advance().span;
             // Cast targets are scalar names, not generic type applications.
@@ -2081,48 +2225,116 @@ impl<'a> Parser<'a> {
         Some(expr)
     }
 
-    fn parse_unary(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        match self.peek().kind {
-            TokenKind::Minus => {
-                let span = self.advance().span;
-                let expr = self.parse_unary(allow_struct_lit)?;
-                Some(Expr::Unary {
-                    op: UnaryOp::Neg,
-                    expr: Box::new(expr),
-                    span: self.site(span),
-                })
-            }
-            TokenKind::Bang => {
-                let span = self.advance().span;
-                let expr = self.parse_unary(allow_struct_lit)?;
-                Some(Expr::Unary {
-                    op: UnaryOp::Not,
-                    expr: Box::new(expr),
-                    span: self.site(span),
-                })
-            }
-            TokenKind::Amp => {
-                let span = self.advance().span;
-                self.error_hint(
-                    "E109",
-                    span,
-                    "explicit `&` borrow operator is not used in minst",
-                    "pass values directly (read-only by default) or use `mut` for mutable borrows",
-                );
-                None
-            }
-            TokenKind::Pipe => {
-                let span = self.advance().span;
-                self.error_hint(
-                    "E124",
-                    span,
-                    "`|x| ...` closure syntax is not used in minst",
-                    "use arrow lambdas instead: `(x) => expr` or `(x, y) => { ... }`",
-                );
-                None
-            }
-            _ => self.parse_postfix(allow_struct_lit),
+    fn parse_term(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        if matches!(
+            self.peek().kind,
+            TokenKind::Minus | TokenKind::Bang | TokenKind::Amp | TokenKind::Pipe
+        ) {
+            return self.parse_unary_prefix(allow_struct_lit);
         }
+        let expr = self.parse_primary(allow_struct_lit)?;
+        if self.starts_postfix(&expr) {
+            self.parse_postfix_tail(expr, allow_struct_lit)
+        } else {
+            Some(expr)
+        }
+    }
+
+    fn starts_postfix(&self, expr: &Expr) -> bool {
+        match self.peek().kind {
+            TokenKind::OptionalDot
+            | TokenKind::Dot
+            | TokenKind::ColonColon
+            | TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::Question => true,
+            TokenKind::Newline => matches!(
+                self.peek_at(1).kind,
+                TokenKind::Dot | TokenKind::OptionalDot
+            ),
+            TokenKind::Lt => matches!(expr, Expr::Ident(_, _) | Expr::Member { .. }),
+            TokenKind::Bang => matches!(
+                self.peek_at(1).kind,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace
+            ),
+            _ => false,
+        }
+    }
+
+    #[inline(never)]
+    fn parse_unary_prefix(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        let mut prefixes = Vec::new();
+        loop {
+            match self.peek().kind {
+                TokenKind::Minus => {
+                    let span = self.advance().span;
+                    if prefixes.len() + self.depth >= MAX_PARSE_DEPTH {
+                        if !self.depth_exceeded {
+                            self.depth_exceeded = true;
+                            self.error(
+                                "E126",
+                                span,
+                                format!(
+                                    "maximum syntax nesting depth ({MAX_PARSE_DEPTH}) exceeded"
+                                ),
+                            );
+                        }
+                        return None;
+                    }
+                    prefixes.push((UnaryOp::Neg, span));
+                }
+                TokenKind::Bang => {
+                    let span = self.advance().span;
+                    if prefixes.len() + self.depth >= MAX_PARSE_DEPTH {
+                        if !self.depth_exceeded {
+                            self.depth_exceeded = true;
+                            self.error(
+                                "E126",
+                                span,
+                                format!(
+                                    "maximum syntax nesting depth ({MAX_PARSE_DEPTH}) exceeded"
+                                ),
+                            );
+                        }
+                        return None;
+                    }
+                    prefixes.push((UnaryOp::Not, span));
+                }
+                TokenKind::Amp => {
+                    let span = self.advance().span;
+                    self.error_hint(
+                        "E109",
+                        span,
+                        "explicit `&` borrow operator is not used in minst",
+                        "pass values directly (read-only by default) or use `mut` for mutable borrows",
+                    );
+                    return None;
+                }
+                TokenKind::Pipe => {
+                    let span = self.advance().span;
+                    self.error_hint(
+                        "E124",
+                        span,
+                        "`|x| ...` closure syntax is not used in minst",
+                        "use arrow lambdas instead: `(x) => expr` or `(x, y) => { ... }`",
+                    );
+                    return None;
+                }
+                _ => break,
+            }
+        }
+        let mut expr = self.parse_primary(allow_struct_lit)?;
+        if self.starts_postfix(&expr) {
+            expr = self.parse_postfix_tail(expr, allow_struct_lit)?;
+        }
+        while let Some((op, span)) = prefixes.pop() {
+            expr = Expr::Unary {
+                op,
+                expr: Box::new(expr),
+                span: self.site(span),
+            };
+        }
+        Some(expr)
     }
 
     // Expand only a callback slot; direct pipeline holes remain untouched.
@@ -2288,8 +2500,8 @@ impl<'a> Parser<'a> {
         Some(args)
     }
 
-    fn parse_postfix(&mut self, allow_struct_lit: bool) -> Option<Expr> {
-        let mut expr = self.parse_primary(allow_struct_lit)?;
+    #[inline(never)]
+    fn parse_postfix_tail(&mut self, mut expr: Expr, allow_struct_lit: bool) -> Option<Expr> {
         loop {
             if matches!(self.peek().kind, TokenKind::Newline)
                 && matches!(
@@ -2514,6 +2726,15 @@ impl<'a> Parser<'a> {
     // Lower value-form `if` to the existing lazy, exhaustive boolean match.
     fn parse_if_value(&mut self) -> Option<Expr> {
         let span = self.advance().span;
+        if !self.push_depth(span) {
+            return None;
+        }
+        let result = self.parse_if_value_inner(span);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_if_value_inner(&mut self, span: Span) -> Option<Expr> {
         let cond = self.parse_expr(false)?;
         let yes = self.parse_value_branch()?;
         self.skip_newlines();
@@ -2545,7 +2766,91 @@ impl<'a> Parser<'a> {
         Some(value)
     }
 
+    #[inline(never)]
+    fn parse_str_literal(&mut self, raw_parts: Vec<RawStrPart>, tok_span: Span) -> Option<Expr> {
+        let mut parts = Vec::new();
+        for rp in raw_parts {
+            match rp {
+                RawStrPart::Literal(s) => parts.push(StrPart::Literal(s)),
+                RawStrPart::ExprSource { code, span } => {
+                    let (mut sub_tokens, lex_diags) =
+                        Lexer::new_at(self.file, &code, span.line, span.col, span.offset)
+                            .tokenize();
+                    // Only a final standalone '=' is a label, never ==, >= or =>.
+                    if let Some(idx) = sub_tokens
+                        .iter()
+                        .rposition(|t| !matches!(t.kind, TokenKind::Eof | TokenKind::Newline))
+                        && matches!(sub_tokens[idx].kind, TokenKind::Eq)
+                        && code.trim_end().ends_with('=')
+                    {
+                        sub_tokens.remove(idx);
+                        let label = code.trim_end().strip_suffix('=').unwrap().trim();
+                        parts.push(StrPart::Literal(format!("{label}=")));
+                    }
+                    self.diagnostics.extend(lex_diags);
+                    let mut nested = Box::new(Parser::with_names(
+                        self.file,
+                        sub_tokens,
+                        Arc::clone(&self.angle_names),
+                        self.depth,
+                    ));
+                    nested.next_expr = self.next_expr;
+                    nested.depth_exceeded = self.depth_exceeded;
+                    nested.generic_names = std::mem::take(&mut self.generic_names);
+                    nested.value_names = std::mem::take(&mut self.value_names);
+                    nested.sites = self.sites.as_deref_mut();
+                    let sub_expr = nested.parse_single_expr();
+                    self.next_expr = nested.next_expr;
+                    self.depth_exceeded |= nested.depth_exceeded;
+                    self.generic_names = nested.generic_names;
+                    self.value_names = nested.value_names;
+                    self.ambiguous_members.extend(nested.ambiguous_members);
+                    self.diagnostics.extend(nested.diagnostics);
+                    if let Some(e) = sub_expr {
+                        parts.push(StrPart::Expr(e));
+                    } else if self.depth_exceeded {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(Expr::Str(parts, self.site(tok_span)))
+    }
+
     fn parse_primary(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        match self.peek().kind {
+            TokenKind::LParen => self.parse_paren_or_lambda(allow_struct_lit),
+            TokenKind::Str(_) => {
+                let tok = self.advance();
+                let TokenKind::Str(raw_parts) = tok.kind else {
+                    unreachable!()
+                };
+                self.parse_str_literal(raw_parts, tok.span)
+            }
+            _ => self.parse_primary_other(allow_struct_lit),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_paren_or_lambda(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        let span = self.peek().span;
+        if let Some(lambda) = self.try_parse_lambda(allow_struct_lit) {
+            return Some(lambda);
+        }
+        self.advance();
+        self.skip_newlines();
+        if matches!(self.peek().kind, TokenKind::RParen) {
+            self.advance();
+            return Some(Expr::UnitLit(self.site(span)));
+        }
+        let inner = self.parse_expr(true)?;
+        self.skip_newlines();
+        self.expect(TokenKind::RParen, "`)`")?;
+        Some(inner)
+    }
+
+    #[inline(never)]
+    fn parse_primary_other(&mut self, allow_struct_lit: bool) -> Option<Expr> {
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::If => self.parse_if_value(),
@@ -2568,50 +2873,6 @@ impl<'a> Parser<'a> {
             TokenKind::Char(c) => {
                 self.advance();
                 Some(Expr::Char(c, self.site(tok.span)))
-            }
-            TokenKind::Str(raw_parts) => {
-                self.advance();
-                let mut parts = Vec::new();
-                for rp in raw_parts {
-                    match rp {
-                        RawStrPart::Literal(s) => parts.push(StrPart::Literal(s)),
-                        RawStrPart::ExprSource { code, span } => {
-                            let (mut sub_tokens, lex_diags) =
-                                Lexer::new_at(self.file, &code, span.line, span.col, span.offset)
-                                    .tokenize();
-                            // Only a final standalone '=' is a label, never ==, >= or =>.
-                            if let Some(idx) = sub_tokens.iter().rposition(|t| {
-                                !matches!(t.kind, TokenKind::Eof | TokenKind::Newline)
-                            }) && matches!(sub_tokens[idx].kind, TokenKind::Eq)
-                                && code.trim_end().ends_with('=')
-                            {
-                                sub_tokens.remove(idx);
-                                let label = code.trim_end().strip_suffix('=').unwrap().trim();
-                                parts.push(StrPart::Literal(format!("{label}=")));
-                            }
-                            self.diagnostics.extend(lex_diags);
-                            let mut nested = Parser::with_names(
-                                self.file,
-                                sub_tokens,
-                                Arc::clone(&self.angle_names),
-                            );
-                            nested.next_expr = self.next_expr;
-                            nested.generic_names = std::mem::take(&mut self.generic_names);
-                            nested.value_names = std::mem::take(&mut self.value_names);
-                            nested.sites = self.sites.as_deref_mut();
-                            let sub_expr = nested.parse_single_expr();
-                            self.next_expr = nested.next_expr;
-                            self.generic_names = nested.generic_names;
-                            self.value_names = nested.value_names;
-                            self.ambiguous_members.extend(nested.ambiguous_members);
-                            self.diagnostics.extend(nested.diagnostics);
-                            if let Some(e) = sub_expr {
-                                parts.push(StrPart::Expr(e));
-                            }
-                        }
-                    }
-                }
-                Some(Expr::Str(parts, self.site(tok.span)))
             }
             TokenKind::NoneKw => {
                 self.advance();
@@ -2663,21 +2924,6 @@ impl<'a> Parser<'a> {
                     Some(Expr::Ident(name, self.site(tok.span)))
                 }
             }
-            TokenKind::LParen => {
-                if let Some(lambda) = self.try_parse_lambda(allow_struct_lit) {
-                    return Some(lambda);
-                }
-                self.advance();
-                self.skip_newlines();
-                if matches!(self.peek().kind, TokenKind::RParen) {
-                    self.advance();
-                    return Some(Expr::UnitLit(self.site(tok.span)));
-                }
-                let inner = self.parse_expr(true)?;
-                self.skip_newlines();
-                self.expect(TokenKind::RParen, "`)`")?;
-                Some(inner)
-            }
             TokenKind::LBracket => {
                 self.advance();
                 self.skip_newlines();
@@ -2719,6 +2965,7 @@ impl<'a> Parser<'a> {
     fn try_parse_lambda(&mut self, allow_struct_lit: bool) -> Option<Expr> {
         let saved_pos = self.pos;
         let saved_diags = self.diagnostics.len();
+        let saved_depth_exceeded = self.depth_exceeded;
         let start = self.advance().span; // '('
         self.skip_newlines();
 
@@ -2728,6 +2975,7 @@ impl<'a> Parser<'a> {
             let TokenKind::Ident(name) = tok.kind else {
                 self.pos = saved_pos;
                 self.diagnostics.truncate(saved_diags);
+                self.depth_exceeded = saved_depth_exceeded;
                 return None;
             };
             self.advance();
@@ -2738,6 +2986,7 @@ impl<'a> Parser<'a> {
                     None => {
                         self.pos = saved_pos;
                         self.diagnostics.truncate(saved_diags);
+                        self.depth_exceeded = saved_depth_exceeded;
                         return None;
                     }
                 }
@@ -2761,12 +3010,14 @@ impl<'a> Parser<'a> {
         if !matches!(self.peek().kind, TokenKind::RParen) {
             self.pos = saved_pos;
             self.diagnostics.truncate(saved_diags);
+            self.depth_exceeded = saved_depth_exceeded;
             return None;
         }
         self.advance(); // ')'
         if !matches!(self.peek().kind, TokenKind::FatArrow) {
             self.pos = saved_pos;
             self.diagnostics.truncate(saved_diags);
+            self.depth_exceeded = saved_depth_exceeded;
             return None;
         }
         self.advance(); // '=>'
@@ -2825,5 +3076,61 @@ impl<'a> Parser<'a> {
                         | TokenKind::LBrace
                 )
             )
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn parse(src: &str) -> Vec<Diagnostic> {
+        let (tokens, lex_diags) = Lexer::new("depth.ms", src).tokenize();
+        assert!(lex_diags.is_empty(), "{lex_diags:?}");
+        Parser::new("depth.ms", tokens).parse_program().1
+    }
+
+    #[test]
+    fn deeply_nested_syntax_returns_clean_diagnostic_without_stack_overflow() {
+        let n = MAX_PARSE_DEPTH + 40;
+        let cases = [
+            format!(
+                "fn main() {{ let x = {}1{} }}",
+                "(".repeat(n),
+                ")".repeat(n)
+            ),
+            format!(
+                "fn main() {{ let x = {}1{} }}",
+                r#""{"#.repeat(n),
+                r#"}" "#.trim().repeat(n)
+            ),
+            format!("fn f(x: {}i32{}) {{}}", "[".repeat(n), "]".repeat(n)),
+            format!(
+                "fn main() {{ {}let x = 1{} }}",
+                "if true { ".repeat(n),
+                " }".repeat(n)
+            ),
+            format!(
+                "fn main() {{ match x {{ {}y{} => 1 }} }}",
+                "some(".repeat(n),
+                ")".repeat(n)
+            ),
+            format!("fn main() {{ let x = {}1 }}", "-".repeat(n)),
+            format!("fn main() {{ let x = {}1 }}", "a ?? ".repeat(n)),
+        ];
+        for (idx, src) in cases.iter().enumerate() {
+            let diags = parse(src);
+            assert!(
+                diags.iter().any(|d| d.code == "E126"),
+                "case {idx}: expected E126 depth diagnostic, got {diags:?}"
+            );
+        }
+
+        // Moderate valid nesting continues to parse cleanly.
+        let ok = format!(
+            "fn main() {{ let x = {}1{} }}",
+            "(".repeat(16),
+            ")".repeat(16)
+        );
+        assert!(parse(&ok).is_empty());
     }
 }

@@ -493,15 +493,22 @@ impl<'a> LlvmCodegen<'a> {
             "store %MinstList zeroinitializer, ptr {}",
             out_slot
         ));
-        let idx_ptr = fb.alloca("map_pidx", "i64");
-        fb.emit(format!("store i64 0, ptr {}", idx_ptr));
 
         let mv = fb.tmp();
         let entries = fb.tmp();
+        let live_len = fb.tmp();
         let ent_len = fb.tmp();
         fb.emit(format!("{} = load %MinstMap, ptr {}", mv, map_ptr));
         fb.emit(format!("{} = extractvalue %MinstMap {}, 0", entries, mv));
+        fb.emit(format!("{} = extractvalue %MinstMap {}, 1", live_len, mv));
         fb.emit(format!("{} = extractvalue %MinstMap {}, 2", ent_len, mv));
+
+        let elem_lty = elem_ty.llvm_val_ty();
+        let output = self.begin_list_output(fb, &elem_lty, &live_len);
+        let idx_ptr = fb.alloca("map_pidx", "i64");
+        let write_ptr = fb.alloca("map_pw", "i64");
+        fb.emit(format!("store i64 0, ptr {}", idx_ptr));
+        fb.emit(format!("store i64 0, ptr {}", write_ptr));
 
         let cond_lbl = fb.label("map.proj.cond");
         let body_lbl = fb.label("map.proj.body");
@@ -547,7 +554,17 @@ impl<'a> LlvmCodegen<'a> {
             extracted, entry_lty, cur_entry, entry_field
         ));
         let owned = self.emit_deep_copy(fb, extracted, &elem_ty);
-        self.emit_list_push(fb, &out_slot, &elem_ty, &owned);
+        let w = fb.tmp();
+        let dst = fb.tmp();
+        let nw = fb.tmp();
+        fb.emit(format!("{} = load i64, ptr {}", w, write_ptr));
+        fb.emit(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i64 {}",
+            dst, elem_lty, output.data, w
+        ));
+        fb.store_value(&elem_ty, &owned, &dst);
+        fb.emit(format!("{} = add i64 {}, 1", nw, w));
+        fb.emit(format!("store i64 {}, ptr {}", nw, write_ptr));
         fb.emit(format!("br label %{}", step_lbl));
 
         fb.start_block(&step_lbl);
@@ -557,6 +574,7 @@ impl<'a> LlvmCodegen<'a> {
         fb.emit(format!("br label %{}", cond_lbl));
 
         fb.start_block(&done_lbl);
+        output.finish(fb, &out_slot, &live_len);
         let out = fb.tmp();
         fb.emit(format!("{} = load %MinstList, ptr {}", out, out_slot));
         (out, IrType::List(Box::new(elem_ty)))
@@ -946,7 +964,7 @@ impl<'a> LlvmCodegen<'a> {
             "{} = extractvalue {} {}, 1",
             cur_k, entry_lty, cur_ent
         ));
-        let (eq, _) = self.emit_binary_op(&mut fb, BinaryOp::Eq, cur_k, "%k".to_string(), kty);
+        let eq = self.emit_key_eq(&mut fb, cur_k, "%k".to_string(), kty);
         fb.emit(format!(
             "br i1 {}, label %{}, label %{}",
             eq, update_lbl, next_lbl
@@ -1205,7 +1223,7 @@ impl<'a> LlvmCodegen<'a> {
             "{} = extractvalue {} {}, 1",
             cur_k, entry_lty, cur_ent
         ));
-        let (eq, _) = self.emit_binary_op(&mut fb, BinaryOp::Eq, cur_k, "%k".to_string(), kty);
+        let eq = self.emit_key_eq(&mut fb, cur_k, "%k".to_string(), kty);
         fb.emit(format!(
             "br i1 {}, label %{}, label %{}",
             eq, hit_lbl, next_lbl
@@ -1327,8 +1345,7 @@ impl<'a> LlvmCodegen<'a> {
             "{} = extractvalue {} {}, 1",
             cur_k, entry_lty, cur_ent
         ));
-        let (eq, _) =
-            self.emit_binary_op(&mut fb, BinaryOp::Eq, cur_k.clone(), "%k".to_string(), kty);
+        let eq = self.emit_key_eq(&mut fb, cur_k.clone(), "%k".to_string(), kty);
         fb.emit(format!(
             "br i1 {}, label %{}, label %{}",
             eq, hit_lbl, next_lbl

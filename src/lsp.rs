@@ -269,9 +269,15 @@ fn diagnostic_to_lsp(lines: &Positions, d: &Diagnostic) -> JsonVal {
 
 // The compiler retains byte offsets for slicing. LSP clients count UTF-16 code
 // units. Convert at the boundary, without changing terminal diagnostics.
-struct Positions<'a> {
+pub(super) fn compute_line_starts(source: &str) -> Rc<[usize]> {
+    std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+        .collect()
+}
+
+pub(super) struct Positions<'a> {
     source: &'a str,
-    starts: Vec<usize>,
+    starts: Rc<[usize]>,
 }
 
 fn utf16_prefix(line: &str, mut units: usize) -> &str {
@@ -285,11 +291,18 @@ fn utf16_prefix(line: &str, mut units: usize) -> &str {
 }
 
 impl<'a> Positions<'a> {
-    fn new(source: &'a str) -> Self {
-        let starts = std::iter::once(0)
-            .chain(source.match_indices('\n').map(|(i, _)| i + 1))
-            .collect();
-        Self { source, starts }
+    pub(super) fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            starts: compute_line_starts(source),
+        }
+    }
+
+    pub(super) fn from_cached(source: &'a str, starts: &Rc<[usize]>) -> Self {
+        Self {
+            source,
+            starts: Rc::clone(starts),
+        }
     }
 
     fn point(&self, offset: usize) -> (i64, i64) {
@@ -339,7 +352,7 @@ fn handle_hover(state: &LspState, params: &JsonVal) -> Option<JsonVal> {
 
     let entry = loaded.modules.first()?;
 
-    let offset = Positions::new(source).byte_at(line, ch)?;
+    let offset = snapshot.positions(source).byte_at(line, ch)?;
     let (span, word, prefix) = word_at(&snapshot.sites, source, offset)?;
     let local = snapshot.index.as_ref().and_then(|index| {
         let symbol = &index.symbols[index.select(span.offset)?];
@@ -620,7 +633,7 @@ fn handle_completion(state: &LspState, params: &JsonVal) -> Vec<JsonVal> {
     let snapshot = state.analysis(uri, source);
     let loaded = &snapshot.loaded;
 
-    let Some(offset) = Positions::new(source).byte_at(line, ch) else {
+    let Some(offset) = snapshot.positions(source).byte_at(line, ch) else {
         return Vec::new();
     };
     let tokens = &snapshot.sites.tokens;
@@ -924,7 +937,7 @@ fn handle_definition(state: &LspState, params: &JsonVal) -> Option<JsonVal> {
     let loaded = &snapshot.loaded;
     let entry = loaded.modules.first()?;
 
-    let lines = Positions::new(source);
+    let lines = snapshot.positions(source);
     let offset = lines.byte_at(line, ch)?;
     let (span, word, prefix) = word_at(&snapshot.sites, source, offset)?;
     let (target, span) = if let Some(owner) = method_owner(&snapshot, span) {
@@ -954,7 +967,9 @@ fn handle_definition(state: &LspState, params: &JsonVal) -> Option<JsonVal> {
         let (target_uri, target_source) = snapshot.targets.get(&target.file)?;
         (
             target_uri.as_str(),
-            Positions::new(target_source).range(span),
+            snapshot
+                .target_positions(&target.file, target_source)
+                .range(span),
         )
     };
     Some(JsonVal::obj(vec![
@@ -1081,7 +1096,7 @@ fn handle_document_symbols(state: &LspState, params: &JsonVal) -> Vec<JsonVal> {
         return Vec::new();
     };
 
-    let lines = Positions::new(source);
+    let lines = snapshot.positions(source);
     let symbol =
         |name: &str, kind: i64, span: Span, detail: Option<String>, children: Vec<JsonVal>| {
             let full = snapshot
@@ -1229,7 +1244,7 @@ fn handle_code_action(state: &LspState, params: &JsonVal) -> Vec<JsonVal> {
         "\n"
     };
     let diags = &snapshot.diagnostics;
-    let lines = Positions::new(source);
+    let lines = snapshot.positions(source);
     let replace = |span: Span, replacement: &str| {
         let (first, start) = lines.point(span.offset);
         let (last, end) = lines.point(span.offset + span.len);
@@ -1372,12 +1387,13 @@ impl<'a> Selection<'a> {
         let pos = params.get("position")?;
         let line = pos.get_i64("line")?;
         let ch = pos.get_i64("character")?;
-        let lines = Positions::new(source);
+        let snapshot = state.analysis(uri, source);
+        let lines = snapshot.positions(source);
         let at = lines.byte_at(line.try_into().ok()?, ch.try_into().ok()?)?;
         if lines.point(at) != (line, ch) {
             return None;
         }
-        let index = state.analysis(uri, source).index.clone()?;
+        let index = snapshot.index.clone()?;
         let id = index.select(at)?;
         let symbol = &index.symbols[id];
         let mut selected = None;
@@ -1486,8 +1502,8 @@ fn handle_signature_help(state: &LspState, params: &JsonVal) -> Option<JsonVal> 
     let line = pos.get_i64("line")? as usize;
     let ch = pos.get_i64("character")? as usize;
     let source = state.source(uri)?;
-    let offset = Positions::new(source).byte_at(line, ch)?;
     let snapshot = state.analysis(uri, source);
+    let offset = snapshot.positions(source).byte_at(line, ch)?;
     let call = snapshot
         .sites
         .calls
@@ -2068,29 +2084,109 @@ fn percent_decode(s: &str) -> String {
 
 // --- Zero-dependency LSP JSON-RPC framing & minimal JSON codec ---
 
+const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_HEADER_COUNT: usize = 64;
+const MAX_CONTENT_LENGTH: usize = 32 * 1024 * 1024;
+
+fn read_bounded_header_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<bool> {
+    line.clear();
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if line.len() + take > MAX_HEADER_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "LSP header line exceeds 8192 bytes",
+                ));
+            }
+            line.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(true);
+        }
+        let len = buf.len();
+        if line.len() + len > MAX_HEADER_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LSP header line exceeds 8192 bytes",
+            ));
+        }
+        line.extend_from_slice(buf);
+        reader.consume(len);
+    }
+}
+
 fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut content_length: Option<usize> = None;
+    let mut header_count: usize = 0;
+    let mut line = Vec::new();
     loop {
-        let mut header = String::new();
-        let n = reader.read_line(&mut header)?;
-        if n == 0 {
-            return Ok(None);
+        if !read_bounded_header_line(reader, &mut line)? {
+            return if header_count == 0 && content_length.is_none() {
+                Ok(None)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading LSP headers",
+                ))
+            };
         }
+        if !line.ends_with(b"\n") {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unterminated LSP header line",
+            ));
+        }
+        let header = std::str::from_utf8(&line)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 LSP header line"))?;
         let trimmed = header.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many LSP headers",
+            ));
+        }
         if let Some((k, v)) = trimmed.split_once(':')
             && k.eq_ignore_ascii_case("Content-Length")
-            && let Ok(len) = v.trim().parse::<usize>()
         {
-            content_length = Some(len);
+            let len = v.trim().parse::<usize>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
+            })?;
+            if len > MAX_CONTENT_LENGTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Content-Length exceeds 32 MiB limit",
+                ));
+            }
+            if content_length.replace(len).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate Content-Length header",
+                ));
+            }
         }
     }
     let Some(len) = content_length else {
-        return Ok(None);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing Content-Length header",
+        ));
     };
-    let mut buf = vec![0u8; len];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "LSP message allocation failed"))?;
+    buf.resize(len, 0);
     reader.read_exact(&mut buf)?;
     Ok(Some(buf))
 }
@@ -2293,5 +2389,84 @@ mod unicode_position_tests {
         );
         assert!(parse_json(r#"{"s":"\ud83d"}"#).is_none());
         assert!(parse_json(r#"{"s":"\ud83d\u1234"}"#).is_none());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_rpc_message_bounds_headers_and_content_length() {
+        // Clean EOF returns Ok(None)
+        let mut empty = Cursor::new(Vec::<u8>::new());
+        assert!(read_rpc_message(&mut empty).unwrap().is_none());
+
+        // Valid message parses cleanly
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"shutdown"}"#;
+        let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        let mut valid = Cursor::new(frame.into_bytes());
+        assert_eq!(
+            read_rpc_message(&mut valid).unwrap().unwrap(),
+            body.as_bytes()
+        );
+
+        // Header line exceeding 8192 bytes without newline is rejected before OOM
+        let long_no_nl = vec![b'A'; MAX_HEADER_LINE_BYTES + 16];
+        let mut long_reader = Cursor::new(long_no_nl);
+        let err = read_rpc_message(&mut long_reader).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Header line exceeding 8192 bytes with newline is rejected
+        let mut long_nl = vec![b'B'; MAX_HEADER_LINE_BYTES + 1];
+        long_nl.push(b'\n');
+        let mut long_nl_reader = Cursor::new(long_nl);
+        assert_eq!(
+            read_rpc_message(&mut long_nl_reader).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // More than 64 headers is rejected
+        let mut many_headers = String::new();
+        for i in 0..=MAX_HEADER_COUNT {
+            many_headers.push_str(&format!("X-Pad-{i}: 1\r\n"));
+        }
+        many_headers.push_str("Content-Length: 2\r\n\r\n{}");
+        let mut many_reader = Cursor::new(many_headers.into_bytes());
+        assert_eq!(
+            read_rpc_message(&mut many_reader).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Content-Length above 32 MiB is rejected
+        let huge = format!("Content-Length: {}\r\n\r\n", MAX_CONTENT_LENGTH + 1);
+        let mut huge_reader = Cursor::new(huge.into_bytes());
+        assert_eq!(
+            read_rpc_message(&mut huge_reader).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Duplicate Content-Length is rejected
+        let dup = "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+        let mut dup_reader = Cursor::new(dup.as_bytes());
+        assert_eq!(
+            read_rpc_message(&mut dup_reader).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn snapshot_caches_positions_line_starts_across_requests() {
+        let uri = "file:///cached_positions.ms";
+        let text = "fn main() {\n    let alpha = 1\n    print(alpha)\n}\n".to_string();
+        let mut state = LspState::default();
+        state.docs.insert(uri.to_owned(), text.clone());
+        let first = state.analysis(uri, &text);
+        let second = state.analysis(uri, &text);
+        assert!(Rc::ptr_eq(&first, &second));
+        assert!(Rc::ptr_eq(&first.line_starts, &second.line_starts));
+        let pos = first.positions(&text);
+        assert_eq!(pos.byte_at(1, 8), text.find("alpha"));
     }
 }

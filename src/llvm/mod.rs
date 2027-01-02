@@ -49,7 +49,6 @@ pub struct LlvmCodegen<'a> {
     source_layouts: HashSet<String>,
     module_files: HashMap<String, String>,
     plan: crate::typed::ProgramPlan,
-    symbols: Option<&'a SymbolTable>,
     current_mod: String,
     module_imports: HashMap<String, HashMap<String, String>>,
     constants: HashMap<(String, String), ConstDecl>,
@@ -62,6 +61,7 @@ pub struct LlvmCodegen<'a> {
     struct_layouts: HashMap<String, StructLayout>,
     enum_layouts: HashMap<String, EnumLayout>,
     mono_type_defs: Vec<String>,
+    mono_enums: Vec<String>,
     mono_type_subst: HashMap<String, HashMap<String, IrType>>,
     mono_type_base: HashMap<String, String>,
 
@@ -76,7 +76,7 @@ pub struct LlvmCodegen<'a> {
     emitted_cloners: HashSet<String>,
     clone_queue: VecDeque<(String, IrType)>,
     emitted_eqs: HashSet<String>,
-    eq_queue: VecDeque<(String, IrType)>,
+    eq_queue: VecDeque<(String, IrType, bool)>,
     emitted_droppers: HashSet<String>,
     drop_queue: VecDeque<(String, IrType)>,
     emitted_hashers: HashSet<String>,
@@ -89,11 +89,9 @@ pub struct LlvmCodegen<'a> {
 }
 
 impl<'a> LlvmCodegen<'a> {
-    pub fn new(file: &'a str, symbols: &'a SymbolTable, program: &Program) -> Self {
+    pub fn new(file: &'a str, _symbols: &'a SymbolTable, program: &Program) -> Self {
         let loaded = LoadedProgram::single(file, program.clone());
-        let mut cg = Self::new_loaded(file, &loaded);
-        cg.symbols = Some(symbols);
-        cg
+        Self::new_loaded(file, &loaded)
     }
 
     pub(crate) fn with_plan(mut self, plan: crate::typed::ProgramPlan) -> Self {
@@ -151,7 +149,6 @@ impl<'a> LlvmCodegen<'a> {
                 .iter()
                 .map(|m| (m.id.clone(), m.file.clone()))
                 .collect(),
-            symbols: None,
             plan: Default::default(),
             current_mod: String::new(),
             module_imports,
@@ -165,6 +162,7 @@ impl<'a> LlvmCodegen<'a> {
             struct_layouts: HashMap::new(),
             enum_layouts: HashMap::new(),
             mono_type_defs: Vec::new(),
+            mono_enums: Vec::new(),
             mono_type_subst: HashMap::new(),
             mono_type_base: HashMap::new(),
             declarations: BTreeMap::new(),
@@ -363,9 +361,9 @@ impl<'a> LlvmCodegen<'a> {
                 progressed = true;
                 self.emit_cloner_fn(&sym, &ty);
             }
-            while let Some((sym, ty)) = self.eq_queue.pop_front() {
+            while let Some((sym, ty, key_mode)) = self.eq_queue.pop_front() {
                 progressed = true;
-                self.emit_eq_fn(&sym, &ty);
+                self.emit_eq_fn(&sym, &ty, key_mode);
             }
             while let Some((sym, ty)) = self.drop_queue.pop_front() {
                 progressed = true;
@@ -406,6 +404,9 @@ impl<'a> LlvmCodegen<'a> {
         }
         // LLVM requires a sized type before it can be passed by value.
         out.push_str(&self.emit_loaded_type_defs(loaded));
+        for mono_key in &self.mono_enums {
+            out.push_str(&self.emit_enum_type_def(mono_key));
+        }
         for td in &self.mono_type_defs {
             out.push_str(td);
             out.push('\n');
@@ -496,14 +497,10 @@ impl<'a> LlvmCodegen<'a> {
     }
 
     fn finish_function(&mut self, mut header: String, fb: &FnBuilder) {
+        header.reserve(fb.allocas.len() + fb.body.len() + 16);
         header.push_str(" {\nentry:\n");
-        for line in fb.allocas.iter().chain(&fb.body) {
-            if !line.ends_with(':') {
-                header.push_str("  ");
-            }
-            header.push_str(line);
-            header.push('\n');
-        }
+        header.push_str(&fb.allocas);
+        header.push_str(&fb.body);
         header.push_str("}\n");
         self.functions_ir.push(header);
     }

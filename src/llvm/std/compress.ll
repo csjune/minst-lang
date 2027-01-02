@@ -1,7 +1,5 @@
-declare i32 @lml_inflate_raw(ptr, i64, ptr, i64, ptr) nounwind
-declare i32 @lml_zlib_decompress(ptr, i64, ptr, i64, ptr) nounwind
-declare i64 @llvm.umin.i64(i64, i64)
-declare i64 @llvm.umax.i64(i64, i64)
+declare i32 @lml_inflate_raw_alloc(ptr, i64, ptr, ptr) nounwind
+declare i32 @lml_zlib_decompress_alloc(ptr, i64, ptr, ptr) nounwind
 
 declare i32 @lml_crc32(ptr, i64, i32) nounwind
 declare i32 @lml_adler32(ptr, i64) nounwind
@@ -169,45 +167,27 @@ error:
 
 @.inflate_error = private unnamed_addr constant [21 x i8] c"decompression failed\00"
 
-; Both codecs return zero for either a short output buffer or a bad stream.
-; A DEFLATE match emits at most 258 bytes for at least two bits. Bound retries
-; by 1032 bytes per input byte and the same 256 MiB limit as lml gzip.
-define internal { i8, %MinstList, %MinstStr } @__minst_inflate(%MinstList %src, i1 %zlib) nounwind {
+define internal { i8, %MinstList, %MinstStr } @__minst_inflate(%MinstList %data, i1 %zlib) nounwind {
 entry:
-  %out_len = alloca i64, align 8
-  %p = extractvalue %MinstList %src, 0
-  %n = extractvalue %MinstList %src, 1
-  %empty = icmp eq i64 %n, 0
-  %base = call i64 @llvm.umin.i64(i64 %n, i64 268435456)
-  %estimate = mul nuw i64 %base, 1032
-  %limit = call i64 @llvm.umin.i64(i64 %estimate, i64 268435456)
-  %initial = call i64 @llvm.umax.i64(i64 %base, i64 256)
-  %decode = select i1 %zlib, ptr @lml_zlib_decompress, ptr @lml_inflate_raw
-  br i1 %empty, label %error, label %allocate
-allocate:
-  %cap = phi i64 [ %initial, %entry ], [ %next, %retry ]
-  %dst = call ptr @__minst_try_alloc(i64 %cap)
-  %oom = icmp eq ptr %dst, null
-  br i1 %oom, label %error, label %attempt
-attempt:
-  %rc = call i32 %decode(ptr %p, i64 %n, ptr %dst, i64 %cap, ptr %out_len)
+  %buffer = alloca ptr, align 8
+  %out = alloca i64, align 8
+  %src = call ptr @__minst_compress_data(%MinstList %data)
+  %n = extractvalue %MinstList %data, 1
+  %decode = select i1 %zlib, ptr @lml_zlib_decompress_alloc, ptr @lml_inflate_raw_alloc
+  %rc = call i32 %decode(ptr %src, i64 %n, ptr %buffer, ptr %out)
   %ok = icmp ne i32 %rc, 0
-  br i1 %ok, label %done, label %retry
-retry:
-  call void @__minst_free(ptr %dst)
-  %full = icmp eq i64 %cap, %limit
-  %twice = shl nuw i64 %cap, 1
-  %next = call i64 @llvm.umin.i64(i64 %twice, i64 %limit)
-  br i1 %full, label %error, label %allocate
-done:
-  %len = load i64, ptr %out_len, align 8
-  %zero = icmp eq i64 %len, 0
-  br i1 %zero, label %release, label %keep
+  br i1 %ok, label %decoded, label %error
+decoded:
+  %p = load ptr, ptr %buffer, align 8
+  %len = load i64, ptr %out, align 8
+  %empty = icmp eq i64 %len, 0
+  br i1 %empty, label %release, label %adopt
 release:
-  call void @__minst_free(ptr %dst)
+  call void @lml_free(ptr %p)
   ret { i8, %MinstList, %MinstStr } zeroinitializer
-keep:
-  %result = call { i8, %MinstList, %MinstStr } @__minst_compress_ok(ptr %dst, i64 %len, i64 %cap)
+adopt:
+  call void @__minst_track_ext_alloc(ptr %p, i64 %len)
+  %result = call { i8, %MinstList, %MinstStr } @__minst_compress_ok(ptr %p, i64 %len, i64 %len)
   ret { i8, %MinstList, %MinstStr } %result
 error:
   ret { i8, %MinstList, %MinstStr } { i8 1, %MinstList zeroinitializer, %MinstStr { ptr @.inflate_error, i64 20, i64 0 } }

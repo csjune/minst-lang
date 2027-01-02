@@ -74,19 +74,31 @@ impl JsonVal {
     }
 }
 
+pub(crate) const MAX_JSON_DEPTH: usize = 128;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
-pub(crate) fn parse_json(src: &str) -> Option<JsonVal> {
+pub(crate) fn parse_json_result(src: &str) -> Result<JsonVal, &'static str> {
     let mut p = JsonParser {
         bytes: src.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let value = p.parse_value()?;
     p.skip_ws();
-    (p.pos == p.bytes.len()).then_some(value)
+    if p.pos == p.bytes.len() {
+        Ok(value)
+    } else {
+        Err("trailing characters in JSON")
+    }
+}
+
+pub(crate) fn parse_json(src: &str) -> Option<JsonVal> {
+    parse_json_result(src).ok()
 }
 
 impl<'a> JsonParser<'a> {
@@ -96,44 +108,57 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_value(&mut self) -> Option<JsonVal> {
+    fn parse_value(&mut self) -> Result<JsonVal, &'static str> {
+        if self.depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded");
+        }
         self.skip_ws();
-        let b = *self.bytes.get(self.pos)?;
+        let b = *self.bytes.get(self.pos).ok_or("unexpected end of JSON")?;
         match b {
             b'{' => self.parse_obj(),
             b'[' => self.parse_arr(),
             b'"' => self.parse_str().map(JsonVal::Str),
             b't' if self.bytes[self.pos..].starts_with(b"true") => {
                 self.pos += 4;
-                Some(JsonVal::Bool(true))
+                Ok(JsonVal::Bool(true))
             }
             b'f' if self.bytes[self.pos..].starts_with(b"false") => {
                 self.pos += 5;
-                Some(JsonVal::Bool(false))
+                Ok(JsonVal::Bool(false))
             }
             b'n' if self.bytes[self.pos..].starts_with(b"null") => {
                 self.pos += 4;
-                Some(JsonVal::Null)
+                Ok(JsonVal::Null)
             }
             b'-' | b'0'..=b'9' => self.parse_num(),
-            _ => None,
+            _ => Err("unexpected JSON token"),
         }
     }
 
-    fn parse_obj(&mut self) -> Option<JsonVal> {
+    fn parse_obj(&mut self) -> Result<JsonVal, &'static str> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded");
+        }
+        self.depth += 1;
+        let res = self.parse_obj_body();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_obj_body(&mut self) -> Result<JsonVal, &'static str> {
         self.pos += 1;
         self.skip_ws();
         let mut out = Vec::new();
         if self.bytes.get(self.pos) == Some(&b'}') {
             self.pos += 1;
-            return Some(JsonVal::Obj(out));
+            return Ok(JsonVal::Obj(out));
         }
         loop {
             self.skip_ws();
             let k = self.parse_str()?;
             self.skip_ws();
             if self.bytes.get(self.pos) != Some(&b':') {
-                return None;
+                return Err("expected ':' in JSON object");
             }
             self.pos += 1;
             let v = self.parse_value()?;
@@ -143,20 +168,30 @@ impl<'a> JsonParser<'a> {
                 Some(&b',') => self.pos += 1,
                 Some(&b'}') => {
                     self.pos += 1;
-                    return Some(JsonVal::Obj(out));
+                    return Ok(JsonVal::Obj(out));
                 }
-                _ => return None,
+                _ => return Err("expected ',' or '}' in JSON object"),
             }
         }
     }
 
-    fn parse_arr(&mut self) -> Option<JsonVal> {
+    fn parse_arr(&mut self) -> Result<JsonVal, &'static str> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded");
+        }
+        self.depth += 1;
+        let res = self.parse_arr_body();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_arr_body(&mut self) -> Result<JsonVal, &'static str> {
         self.pos += 1;
         self.skip_ws();
         let mut out = Vec::new();
         if self.bytes.get(self.pos) == Some(&b']') {
             self.pos += 1;
-            return Some(JsonVal::Arr(out));
+            return Ok(JsonVal::Arr(out));
         }
         loop {
             let v = self.parse_value()?;
@@ -166,25 +201,29 @@ impl<'a> JsonParser<'a> {
                 Some(&b',') => self.pos += 1,
                 Some(&b']') => {
                     self.pos += 1;
-                    return Some(JsonVal::Arr(out));
+                    return Ok(JsonVal::Arr(out));
                 }
-                _ => return None,
+                _ => return Err("expected ',' or ']' in JSON array"),
             }
         }
     }
 
-    fn hex_quad(&mut self) -> Option<u32> {
-        let digits = self.bytes.get(self.pos..self.pos + 4)?;
+    fn hex_quad(&mut self) -> Result<u32, &'static str> {
+        let digits = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or("truncated unicode escape")?;
         if !digits.iter().all(u8::is_ascii_hexdigit) {
-            return None;
+            return Err("invalid hex digits in unicode escape");
         }
         self.pos += 4;
-        u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+        let s = std::str::from_utf8(digits).map_err(|_| "invalid UTF-8 in unicode escape")?;
+        u32::from_str_radix(s, 16).map_err(|_| "invalid hex escape")
     }
 
-    fn parse_str(&mut self) -> Option<String> {
+    fn parse_str(&mut self) -> Result<String, &'static str> {
         if self.bytes.get(self.pos) != Some(&b'"') {
-            return None;
+            return Err("expected JSON string");
         }
         self.pos += 1;
         let mut out = String::new();
@@ -198,15 +237,21 @@ impl<'a> JsonParser<'a> {
                 }
                 self.pos += 1;
             }
-            out.push_str(std::str::from_utf8(&self.bytes[start..self.pos]).ok()?);
-            let delimiter = *self.bytes.get(self.pos)?;
+            out.push_str(
+                std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| "invalid UTF-8 in JSON string")?,
+            );
+            let delimiter = *self.bytes.get(self.pos).ok_or("unterminated JSON string")?;
             self.pos += 1;
             match delimiter {
-                b'"' => return Some(out),
+                b'"' => return Ok(out),
                 b'\\' => {}
-                _ => return None,
+                _ => return Err("unescaped control character in JSON string"),
             }
-            let esc = *self.bytes.get(self.pos)?;
+            let esc = *self
+                .bytes
+                .get(self.pos)
+                .ok_or("unterminated escape in JSON string")?;
             self.pos += 1;
             out.push(match esc {
                 b'"' | b'\\' | b'/' => esc as char,
@@ -218,34 +263,38 @@ impl<'a> JsonParser<'a> {
                 b'u' => {
                     let code = self.hex_quad()?;
                     let scalar = if (0xd800..=0xdbff).contains(&code) {
-                        if self.bytes.get(self.pos..self.pos + 2)? != b"\\u" {
-                            return None;
+                        if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u".as_slice()) {
+                            return Err("unpaired high surrogate in JSON string");
                         }
                         self.pos += 2;
                         let low = self.hex_quad()?;
                         if !(0xdc00..=0xdfff).contains(&low) {
-                            return None;
+                            return Err("invalid low surrogate in JSON string");
                         }
                         0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
                     } else {
                         code
                     };
-                    char::from_u32(scalar)?
+                    char::from_u32(scalar).ok_or("invalid Unicode scalar in JSON string")?
                 }
-                _ => return None,
+                _ => return Err("invalid escape sequence in JSON string"),
             });
         }
     }
 
-    fn digits(&mut self) -> Option<()> {
+    fn digits(&mut self) -> Result<(), &'static str> {
         let start = self.pos;
         while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
             self.pos += 1;
         }
-        (self.pos > start).then_some(())
+        if self.pos > start {
+            Ok(())
+        } else {
+            Err("expected digits in JSON number")
+        }
     }
 
-    fn parse_num(&mut self) -> Option<JsonVal> {
+    fn parse_num(&mut self) -> Result<JsonVal, &'static str> {
         let start = self.pos;
         if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
@@ -266,8 +315,9 @@ impl<'a> JsonParser<'a> {
             }
             self.digits()?;
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
-        Some(match slice.parse() {
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in JSON number")?;
+        Ok(match slice.parse() {
             Ok(n) => JsonVal::Num(n),
             Err(_) => JsonVal::NumberLiteral(slice.to_owned()),
         })
@@ -313,5 +363,36 @@ mod tests {
         ] {
             assert!(parse_json(input).is_none(), "{input:?}");
         }
+    }
+
+    #[test]
+    fn enforces_max_nesting_depth_for_arrays_and_objects() {
+        let ok_arr = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(parse_json_result(&ok_arr).is_ok());
+
+        let deep_arr = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert_eq!(
+            parse_json_result(&deep_arr).unwrap_err(),
+            "JSON nesting depth exceeded"
+        );
+        assert!(parse_json(&deep_arr).is_none());
+
+        let deep_obj = format!(
+            "{}1{}",
+            r#"{"a":"#.repeat(MAX_JSON_DEPTH + 1),
+            "}".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert_eq!(
+            parse_json_result(&deep_obj).unwrap_err(),
+            "JSON nesting depth exceeded"
+        );
     }
 }

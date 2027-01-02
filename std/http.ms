@@ -80,7 +80,20 @@ pub fn parse_url(url: str) -> Result<ParsedUrl, str> {
     }
     for i in 0..host_end {
         let b = str.byte_at(authority, i) ?? 0
-        if b <= 32 || b == 127 || (b == 91 && i != 0) || (b == 93 && !bracketed) {
+        if b <= 32 ||
+        b == 127 ||
+        b == 34 ||
+        b == 60 ||
+        b == 62 ||
+        b == 64 ||
+        b == 92 ||
+        b == 94 ||
+        b == 96 ||
+        b == 123 ||
+        b == 124 ||
+        b == 125 ||
+        (b == 91 && i != 0) ||
+        (b == 93 && (!bracketed || i != host_end - 1)) {
             return err("invalid host or port")
         }
     }
@@ -100,6 +113,13 @@ pub fn parse_url(url: str) -> Result<ParsedUrl, str> {
         port = parse<u16>(text)?
         if port == 0 {
             return err("invalid host or port")
+        }
+    }
+
+    for i in 0..len(target) {
+        let b = str.byte_at(target, i) ?? 0
+        if b <= 32 || b == 127 {
+            return err("invalid URL target")
         }
     }
 
@@ -157,6 +177,12 @@ pub fn get(url: str) -> Result<HttpResponse, str> {
 pub fn post(url: str, body: str, content_type: str) -> Result<HttpResponse, str> {
     var hdrs = ""
     if len(content_type) > 0 {
+        for i in 0..len(content_type) {
+            let b = str.byte_at(content_type, i) ?? 0
+            if b < 32 || b == 127 {
+                return err("invalid content type")
+            }
+        }
         hdrs = "Content-Type: {content_type}\r\n"
     }
     return request("POST", url, hdrs, str.to_bytes(body), 30000)

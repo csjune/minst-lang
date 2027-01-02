@@ -58,6 +58,8 @@ declare ptr @memset(ptr, i32, i64)
 declare void @lml_stdout_write(ptr, i32)
 declare void @lml_stderr_write(ptr, i32)
 declare void @lml_exit(i32)
+declare i32 @lml_os_pid()
+declare i64 @lml_mix_bits(i64)
 declare void @lml_buf_init(ptr)
 declare void @lml_buf_free(ptr)
 declare i32 @lml_buf_push_u8(ptr, i8)
@@ -75,6 +77,7 @@ declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
 declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)
 
 @__minst_live_allocs = internal global i64 0, align 8
+@__minst_hash_seed = internal global i64 0, align 8
 @.str_nl = private unnamed_addr constant [2 x i8] c"\0A\00"
 @.str_empty = private unnamed_addr constant [1 x i8] c"\00"
 @.fmt_true = private unnamed_addr constant [5 x i8] c"true\00"
@@ -248,9 +251,37 @@ entry:
   ret ptr %out
 }
 
+define internal i64 @__minst_get_hash_seed() nounwind {
+entry:
+  %stack_var = alloca i64, align 8
+  %cur = load atomic i64, ptr @__minst_hash_seed acquire, align 8
+  %ready = icmp ne i64 %cur, 0
+  br i1 %ready, label %done, label %init
+init:
+  %g_addr = ptrtoint ptr @__minst_hash_seed to i64
+  %s_addr = ptrtoint ptr %stack_var to i64
+  %pid32 = call i32 @lml_os_pid()
+  %pid64 = zext i32 %pid32 to i64
+  %m0 = call i64 @lml_mix_bits(i64 %g_addr)
+  %x1 = xor i64 %m0, %s_addr
+  %m1 = call i64 @lml_mix_bits(i64 %x1)
+  %x2 = xor i64 %m1, %pid64
+  %m2 = call i64 @lml_mix_bits(i64 %x2)
+  %cand = or i64 %m2, 1
+  %res = cmpxchg ptr @__minst_hash_seed, i64 0, i64 %cand acq_rel acquire, align 8
+  %prev = extractvalue { i64, i1 } %res, 0
+  %won = extractvalue { i64, i1 } %res, 1
+  %chosen = select i1 %won, i64 %cand, i64 %prev
+  ret i64 %chosen
+done:
+  ret i64 %cur
+}
+
 define i64 @__minst_hash_u64(i64 %v) nounwind {
 entry:
-  %x0 = add i64 %v, -7046029254386353131
+  %seed = call i64 @__minst_get_hash_seed()
+  %vs = xor i64 %v, %seed
+  %x0 = add i64 %vs, -7046029254386353131
   %s1 = lshr i64 %x0, 30
   %x1 = xor i64 %x0, %s1
   %m1 = mul i64 %x1, -4658895280553007687
@@ -325,21 +356,36 @@ ret_static:
 
 define i32 @__minst_memcmp(ptr %a, ptr %b, i64 %n) nounwind {
 entry:
-  br label %loop
-loop:
-  %i = phi i64 [ 0, %entry ], [ %next, %step ]
+  br label %word_loop
+word_loop:
+  %wi = phi i64 [ 0, %entry ], [ %wnext, %word_step ]
+  %rem = sub i64 %n, %wi
+  %has8 = icmp uge i64 %rem, 8
+  br i1 %has8, label %word_cmp, label %byte_loop
+word_cmp:
+  %wpa = getelementptr i8, ptr %a, i64 %wi
+  %wpb = getelementptr i8, ptr %b, i64 %wi
+  %wa = load i64, ptr %wpa, align 1
+  %wb = load i64, ptr %wpb, align 1
+  %weq = icmp eq i64 %wa, %wb
+  br i1 %weq, label %word_step, label %byte_loop
+word_step:
+  %wnext = add i64 %wi, 8
+  br label %word_loop
+byte_loop:
+  %i = phi i64 [ %wi, %word_loop ], [ %wi, %word_cmp ], [ %next, %step ]
   %done = icmp uge i64 %i, %n
   br i1 %done, label %ret_eq, label %cmp
 cmp:
   %pa = getelementptr i8, ptr %a, i64 %i
   %pb = getelementptr i8, ptr %b, i64 %i
-  %ca = load i8, ptr %pa
-  %cb = load i8, ptr %pb
+  %ca = load i8, ptr %pa, align 1
+  %cb = load i8, ptr %pb, align 1
   %eq = icmp eq i8 %ca, %cb
   br i1 %eq, label %step, label %diff
 step:
   %next = add i64 %i, 1
-  br label %loop
+  br label %byte_loop
 diff:
   %za = zext i8 %ca to i32
   %zb = zext i8 %cb to i32
@@ -452,6 +498,106 @@ entry:
   call void @lml_buf_free(ptr %buf)
   call void @lml_exit(i32 1)
   unreachable
+}
+
+; Appends a counted byte slice to an LmlByteBuf, aborting cleanly on overflow/OOM.
+define internal void @__minst_buf_push_slice(ptr %buf, ptr %p, i64 %len) nounwind {
+entry:
+  %empty = icmp eq i64 %len, 0
+  br i1 %empty, label %done, label %check_len
+check_len:
+  %too_big = icmp ugt i64 %len, 2147483647
+  br i1 %too_big, label %fail, label %push
+push:
+  %len32 = trunc i64 %len to i32
+  %ok = call i32 @lml_buf_push_bytes(ptr %buf, ptr %p, i32 %len32)
+  %failed = icmp eq i32 %ok, 0
+  br i1 %failed, label %fail, label %done
+fail:
+  call void @lml_buf_free(ptr %buf)
+  call void @__minst_allocation_failure()
+  unreachable
+done:
+  ret void
+}
+
+; Encodes a Unicode scalar value directly into an LmlByteBuf with zero heap intermediates.
+define internal void @__minst_buf_push_char(ptr %buf, i32 %c) nounwind {
+entry:
+  %tmp = alloca [4 x i8], align 1
+  %le7f = icmp ule i32 %c, 127
+  br i1 %le7f, label %enc1, label %chk2
+enc1:
+  %b0_1 = trunc i32 %c to i8
+  store i8 %b0_1, ptr %tmp, align 1
+  call void @__minst_buf_push_slice(ptr %buf, ptr %tmp, i64 1)
+  ret void
+chk2:
+  %le7ff = icmp ule i32 %c, 2047
+  br i1 %le7ff, label %enc2, label %chk3
+enc2:
+  %t2_0 = lshr i32 %c, 6
+  %t2_1 = or i32 %t2_0, 192
+  %b2_0 = trunc i32 %t2_1 to i8
+  %t2_2 = and i32 %c, 63
+  %t2_3 = or i32 %t2_2, 128
+  %b2_1 = trunc i32 %t2_3 to i8
+  store i8 %b2_0, ptr %tmp, align 1
+  %p2_1 = getelementptr i8, ptr %tmp, i64 1
+  store i8 %b2_1, ptr %p2_1, align 1
+  call void @__minst_buf_push_slice(ptr %buf, ptr %tmp, i64 2)
+  ret void
+chk3:
+  %is_surr_lo = icmp uge i32 %c, 55296
+  %is_surr_hi = icmp ule i32 %c, 57343
+  %is_surr = and i1 %is_surr_lo, %is_surr_hi
+  %gt_max = icmp ugt i32 %c, 1114111
+  %invalid = or i1 %is_surr, %gt_max
+  %cp = select i1 %invalid, i32 65533, i32 %c
+  %leffff = icmp ule i32 %cp, 65535
+  br i1 %leffff, label %enc3, label %enc4
+enc3:
+  %t3_0 = lshr i32 %cp, 12
+  %t3_1 = or i32 %t3_0, 224
+  %b3_0 = trunc i32 %t3_1 to i8
+  %t3_2 = lshr i32 %cp, 6
+  %t3_3 = and i32 %t3_2, 63
+  %t3_4 = or i32 %t3_3, 128
+  %b3_1 = trunc i32 %t3_4 to i8
+  %t3_5 = and i32 %cp, 63
+  %t3_6 = or i32 %t3_5, 128
+  %b3_2 = trunc i32 %t3_6 to i8
+  store i8 %b3_0, ptr %tmp, align 1
+  %p3_1 = getelementptr i8, ptr %tmp, i64 1
+  store i8 %b3_1, ptr %p3_1, align 1
+  %p3_2 = getelementptr i8, ptr %tmp, i64 2
+  store i8 %b3_2, ptr %p3_2, align 1
+  call void @__minst_buf_push_slice(ptr %buf, ptr %tmp, i64 3)
+  ret void
+enc4:
+  %t4_0 = lshr i32 %cp, 18
+  %t4_1 = or i32 %t4_0, 240
+  %b4_0 = trunc i32 %t4_1 to i8
+  %t4_2 = lshr i32 %cp, 12
+  %t4_3 = and i32 %t4_2, 63
+  %t4_4 = or i32 %t4_3, 128
+  %b4_1 = trunc i32 %t4_4 to i8
+  %t4_5 = lshr i32 %cp, 6
+  %t4_6 = and i32 %t4_5, 63
+  %t4_7 = or i32 %t4_6, 128
+  %b4_2 = trunc i32 %t4_7 to i8
+  %t4_8 = and i32 %cp, 63
+  %t4_9 = or i32 %t4_8, 128
+  %b4_3 = trunc i32 %t4_9 to i8
+  store i8 %b4_0, ptr %tmp, align 1
+  %p4_1 = getelementptr i8, ptr %tmp, i64 1
+  store i8 %b4_1, ptr %p4_1, align 1
+  %p4_2 = getelementptr i8, ptr %tmp, i64 2
+  store i8 %b4_2, ptr %p4_2, align 1
+  %p4_3 = getelementptr i8, ptr %tmp, i64 3
+  store i8 %b4_3, ptr %p4_3, align 1
+  call void @__minst_buf_push_slice(ptr %buf, ptr %tmp, i64 4)
+  ret void
 }
 
 ; Finalizes an LmlByteBuf into an owned Zig-style [:0]const u8 %MinstStr (NUL sentinel at ptr[len]).
